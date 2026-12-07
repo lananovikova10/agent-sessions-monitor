@@ -1,0 +1,47 @@
+# Agent Sessions Monitor
+
+Finds and watches your coding-agent sessions across apps (Claude Code, Codex, Air cloud tasks, Junie, Factory Droid, Gemini CLI, Cursor CLI) and keeps a local dashboard, **Agent Flight Control Center**, showing:
+- which sessions need your input (blocked on a question or permission, asking you something, ready for review, waiting for your next instruction, stalled);
+- 1–3 concrete next steps per session.
+
+Read-only: it never types into or changes a session.
+
+## Use
+
+- **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every 5 minutes, and the tab title shows how many sessions need you.
+- **Which sessions:** automatic. Every sweep discovers running sessions plus anything active in the last 3 days, from every source.
+  - New sessions join on the next sweep and are tagged **New** for about an hour.
+  - In `sessions.toml` you can change the window or the sources, pin a session with `[[session]]`, or drop one with `[[exclude]]`.
+  - Skipped by default: Yab browser helper agents, finished `claude -p` runs, Codex subagent threads, older runs of recurring automations, and Junie's commit-message helper calls.
+- **Run a check now:** `./run.sh`. Use `--no-ai` for states only, or `--force` to regenerate all advice.
+- **Schedule:** launchd runs a check hourly 09:00–20:00, Monday–Friday. If the Mac was asleep, one catch-up check runs on wake.
+  - `./install.sh` installs or reinstalls the job; `./install.sh --uninstall` removes it.
+- **Logs:** `logs/monitor.log` and `logs/monitor.err.log`.
+
+## How a check works
+
+1. `monitor/sources.py` discovers sessions and `monitor/collect.py` reads them. No AI.
+   - Claude Code: `~/.claude/sessions/*.json` (status, pid) and `~/.claude/projects/<dir>/<id>.jsonl`. Desktop-app titles and archived flags come from `~/Library/Application Support/Claude/claude-code-sessions`.
+   - Codex: `~/.codex/session_index.jsonl` and `~/.codex/sessions/**/rollout-*.jsonl[.zst]`.
+   - Air cloud: `aircli --json cloud list --all --status`. Needs a valid `aircli login`.
+   - Junie `~/.junie/sessions/*/transcript.md`, Factory `~/.factory/sessions/*/*.jsonl`, Gemini `~/.gemini/tmp/*/chats/*.json`, Cursor `~/.cursor/chats/*/*/meta.json` (prompts only).
+2. Rules assign each session a state: blocked, question, ready, stalled, your turn, working, dormant, ended, or unreadable.
+3. `monitor/advise.py` sends sessions whose facts changed to `claude -p` (no tools, Sonnet) for advice. Unchanged sessions reuse cached advice from `state/advice.json`.
+4. `monitor/render.py` writes `dashboard/index.html`. The latest raw snapshot is in `state/latest.json`.
+
+Optional settings in `sessions.toml`:
+
+```toml
+[monitor]
+model = "sonnet"          # model for advice
+advice_timeout_s = 300
+```
+
+## Limits
+
+- Sessions from older Claude Code versions, and Yab helper agents, keep no transcript, so they show as "Unreadable".
+- A permission prompt can't be seen directly. A non-long-running tool that has been pending for over 3 minutes while the session is busy is reported as "likely a permission prompt".
+- Cursor CLI stores only your prompts locally, so its strips can't show the agent's reply.
+- The Air cloud reader handles the CLI's JSON generically and hasn't been tested on real output yet, because the sign-in had expired. Check the first sweep after `aircli login`.
+- Hermes is left out: its sessions are Telegram chats and cron jobs, not coding sessions.
+- Codex has no per-thread process status. A session counts as "working" while a turn is open in its rollout file.

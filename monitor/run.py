@@ -1,0 +1,99 @@
+"""One monitor check: collect -> advise -> render. Started hourly by launchd, or by hand via ./run.sh."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import sys
+import time
+import tomllib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import advise as advise_mod  # noqa: E402
+import collect as collect_mod  # noqa: E402
+import render as render_mod  # noqa: E402
+import sources as sources_mod  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATE_DIR = os.path.join(ROOT, "state")
+DASHBOARD = os.path.join(ROOT, "dashboard", "index.html")
+
+# Schedule shown on the page; launchd's plist (install.sh) uses the same values.
+HOURS = range(9, 21)          # 09:00 ... 20:00
+WEEKDAYS = {0, 1, 2, 3, 4}    # Monday ... Friday
+
+
+def _load_json(path: str, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def _save_json(path: str, data) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=2, default=str, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", default=os.path.join(ROOT, "sessions.toml"))
+    ap.add_argument("--no-ai", action="store_true", help="skip the advice step (states only)")
+    ap.add_argument("--force", action="store_true", help="regenerate advice for every session")
+    args = ap.parse_args()
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    os.makedirs(os.path.dirname(DASHBOARD), exist_ok=True)
+    lock = open(os.path.join(STATE_DIR, "run.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another check is already running; skipping.")
+        return 0
+
+    started = time.time()
+    with open(args.config, "rb") as fh:
+        cfg = tomllib.load(fh)
+    settings = cfg.get("monitor", {})
+    entries, notices = sources_mod.discover(cfg)
+    sessions = collect_mod.collect(entries, cfg.get("discover", {}).get("exclude_prompts"))
+
+    # Remember when each session first appeared, so new arrivals get flagged on the page.
+    seen_path = os.path.join(STATE_DIR, "seen.json")
+    seen = _load_json(seen_path, {})
+    first_run = not seen
+    for s in sessions:
+        seen.setdefault(s["key"], 0 if first_run else started)  # 0 = already there when monitoring began
+        s["first_seen"] = seen[s["key"]] or None
+        s["is_new"] = bool(seen[s["key"]]) and started - seen[s["key"]] < 3600 * 1.5
+    _save_json(seen_path, seen)
+
+    cache_path = os.path.join(STATE_DIR, "advice.json")
+    cache = {} if args.force else _load_json(cache_path, {})
+    error = None
+    if args.no_ai:
+        advice = {k: v for k, v in cache.items()}
+    else:
+        advice, error = advise_mod.advise(sessions, cache, model=settings.get("model", "sonnet"),
+                                          timeout=int(settings.get("advice_timeout_s", 300)))
+        _save_json(cache_path, cache | advice)
+
+    _save_json(os.path.join(STATE_DIR, "latest.json"),
+               {"checked_at": started, "error": error, "notices": notices, "sessions": sessions, "advice": advice})
+    render_mod.render(sessions, advice, DASHBOARD, error=error, notices=notices, checked_at=started,
+                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS))
+
+    needs = [s["name"] for s in sessions if advice.get(s["key"], {}).get("needs_you")]
+    new = [s["name"] for s in sessions if s.get("is_new")]
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(sessions)} sessions in {time.time() - started:.0f}s; "
+          f"new: {', '.join(new) or 'none'}; "
+          f"needs you: {', '.join(needs) or 'none'}" + (f"; advice error: {error}" if error else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

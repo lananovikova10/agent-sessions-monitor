@@ -1,0 +1,5 @@
+state/
+logs/
+dashboard/
+__pycache__/
+.playwright-mcp/

@@ -1,0 +1,37 @@
+# Agent Flight Control Center: which sessions are on frequency.
+#
+# Discovery runs on every sweep: any running session, plus any session active in the last
+# `active_days`, from every source below joins the monitor automatically. Nothing to list by hand.
+
+[discover]
+enabled = true
+active_days = 3
+# claude  = Claude Code: CLI, IDE/SDK and the Claude desktop app's Code tab
+# codex   = Codex: desktop app, CLI, Air IDE plugin
+# air     = Air cloud tasks (needs `aircli login`)
+# junie, factory (Droid), gemini (Gemini CLI), cursor (Cursor CLI)
+sources = ["claude", "codex", "air", "junie", "factory", "gemini", "cursor"]
+# Session folders to ignore (glob). Yab's browser helper agents aren't coding sessions.
+exclude_cwd = ["*/Library/Application Support/Yab/agent/*"]
+# First prompts that mark an IDE helper call (e.g. Junie writing a commit message), not a session.
+exclude_prompts = ["Write a Git commit message*", "Generate a commit message*", "Summarize the following*"]
+# Recurring automations (e.g. "Daily Lenny Digest") create a new thread per run: show only the latest.
+collapse_repeats = true
+# Finished headless runs (`claude -p`, SDK scripts) are skipped; set true to include them.
+include_headless = false
+
+# [monitor]
+# model = "sonnet"           # model for next-step advice
+# advice_timeout_s = 300
+
+# Pin a session to keep it on frequency even after it goes quiet:
+# [[session]]
+# kind = "claude"            # claude | codex
+# id = "a422b952-f647-49d1-8642-721f1300cf8f"
+# name = "aidoptiondashboard-17"
+
+# Drop a session (by id or name glob) from the monitor:
+# [[exclude]]
+# id = "8328fe95-df71-4f0e-baa0-523721eea287"
+# [[exclude]]
+# name = "Use skill /inbox-extractor"
