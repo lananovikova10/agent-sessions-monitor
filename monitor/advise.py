@@ -68,7 +68,8 @@ def save_cache(path: str, new: dict) -> dict:
     """Merge new advice into the cache file on disk and return the result.
 
     The hourly sweep and the menu bar's one-session advice job both write it, so the merge re-reads the
-    file under a lock instead of overwriting it with what was read minutes earlier."""
+    file under a lock, and an entry on disk that was generated later than the new one is kept. (A sweep
+    passes advice it read minutes earlier, or that old advice marked stale, which keeps its generated_at.)"""
     with open(path + ".lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
@@ -76,7 +77,13 @@ def save_cache(path: str, new: dict) -> dict:
                 current = json.load(fh)
         except (OSError, json.JSONDecodeError):
             current = {}
-        merged = (current if isinstance(current, dict) else {}) | new
+        current = current if isinstance(current, dict) else {}
+        merged = dict(current)
+        for k, v in new.items():
+            old = current.get(k)
+            if isinstance(old, dict) and (old.get("generated_at") or 0) > (v.get("generated_at") or 0):
+                continue
+            merged[k] = v
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as fh:
             json.dump(merged, fh, indent=2, default=str, ensure_ascii=False)

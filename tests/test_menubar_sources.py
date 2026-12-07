@@ -67,15 +67,20 @@ class LiveTick(unittest.TestCase):
             p.stop()
         self.dir.cleanup()
 
-    def test_no_advice_requests_outside_swiftbar(self):
+    def test_no_advice_requests_outside_the_plugin(self):
         with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(menubar.subprocess, "Popen") as popen:
-            os.environ.pop("SWIFTBAR", None)
+            for k in ("AFCC_MENUBAR", "SWIFTBAR_PLUGIN_PATH"):
+                os.environ.pop(k, None)
             self.assertEqual(menubar.request_advice([live("a", "question", "f1")], {}, NOW), [])
             popen.assert_not_called()
 
+    def test_plugin_wrapper_sets_the_flag(self):
+        with open(os.path.join(helpers.ROOT, "menubar", "afcc.1m.sh")) as fh:
+            self.assertIn("export AFCC_MENUBAR=1", fh.read())
+
     def test_request_starts_one_job_and_remembers_it(self):
         sessions = [live("a", "question", "f1")]
-        with mock.patch.dict(os.environ, {"SWIFTBAR": "1"}), mock.patch.object(menubar.subprocess, "Popen") as popen, \
+        with mock.patch.dict(os.environ, {"AFCC_MENUBAR": "1"}), mock.patch.object(menubar.subprocess, "Popen") as popen, \
                 mock.patch.object(menubar, "ROOT", self.dir.name):
             self.assertEqual(menubar.request_advice(sessions, {}, NOW), ["a"])
             self.assertEqual(menubar.request_advice(sessions, {}, NOW), [])  # asked already for these facts
@@ -88,10 +93,17 @@ class LiveTick(unittest.TestCase):
         sessions = [live("a", "question", "f1")]
         fresh = {"a": {"fingerprint": "f1", "needs_you": True, "urgency": "now", "headline": "Pick a demo database",
                        "next_steps": ["Reply \"use SQLite\""]}}
-        with mock.patch.object(menubar, "snapshot", lambda: (sessions, {}, {})), \
+        reads = []
+
+        def snapshot():  # live states plus whatever advice is on disk at the time
+            reads.append(1)
+            with open(os.path.join(self.state, "advice.json")) as fh:
+                return sessions, json.load(fh), {}
+        with mock.patch.object(menubar, "snapshot", snapshot), \
                 mock.patch.object(menubar.advise_mod, "advise", lambda todo, cache, **kw: (fresh, None)), \
                 mock.patch("sys.stdout"):
             menubar.advise_now(["a"])
+        self.assertEqual(len(reads), 2)  # states are read again after the advice call
         with open(os.path.join(self.state, "advice.json")) as fh:
             saved = json.load(fh)
         self.assertEqual(set(saved), {"other", "a"})
@@ -115,6 +127,19 @@ class SaveAdvice(unittest.TestCase):
             self.assertEqual(set(merged), {"a", "b"})
             with open(path) as fh:
                 self.assertEqual(json.load(fh), merged)
+
+    def test_newer_advice_on_disk_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "advice.json")
+            # the menu bar's job wrote fresh advice while a sweep ran with what it read at its start
+            advise.save_cache(path, {"x": {"fingerprint": "new", "generated_at": NOW, "headline": "fresh"}})
+            merged = advise.save_cache(path, {
+                "x": {"fingerprint": "old", "generated_at": NOW - 3600, "headline": "old", "stale": True},
+                "y": {"fingerprint": "y1", "generated_at": NOW - 10, "headline": "other"}})
+            self.assertEqual(merged["x"]["headline"], "fresh")
+            self.assertEqual(merged["y"]["headline"], "other")
+            merged = advise.save_cache(path, {"x": {"fingerprint": "newer", "generated_at": NOW + 60, "headline": "newer"}})
+            self.assertEqual(merged["x"]["headline"], "newer")
 
 
 class Discover(unittest.TestCase):

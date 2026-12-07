@@ -134,8 +134,11 @@ def _busy(lock_path: str) -> bool:
 
 
 def request_advice(sessions: list[dict], advice: dict, now: float) -> list[str]:
-    """From SwiftBar's tick only: start a background advice job for the sessions due. Returns their keys."""
-    if not os.environ.get("SWIFTBAR") or not _config().get("monitor", {}).get("live_advice", True):
+    """From the menu bar plugin's tick only (menubar/afcc.1m.sh exports AFCC_MENUBAR=1; SwiftBar's own
+    variable covers a plugin installed before that): start a background advice job for the sessions due.
+    Direct runs (tests, the bug hunter) never start one. Returns their keys."""
+    from_plugin = os.environ.get("AFCC_MENUBAR") == "1" or bool(os.environ.get("SWIFTBAR_PLUGIN_PATH"))
+    if not from_plugin or not _config().get("monitor", {}).get("live_advice", True):
         return []
     asked = _load(ASKED, {})
     keys = due_for_advice(sessions, advice, asked, now)
@@ -168,7 +171,9 @@ def advise_now(keys: list[str]) -> None:
                                          timeout=int(settings.get("advice_timeout_s", 300)))
         good = {k: v for k, v in fresh.items() if not v.get("stale")}
         if good:
-            advice = advise_mod.save_cache(os.path.join(STATE_DIR, "advice.json"), good)
+            advise_mod.save_cache(os.path.join(STATE_DIR, "advice.json"), good)
+        # The advice call can take minutes; render states read now, not those from before it.
+        sessions, advice, latest = snapshot()
         write_page(sessions, advice, latest, time.time())
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} advice for {len(good)} of {len(todo)} sessions that need you "
               f"in {time.time() - started:.0f}s" + (f"; advice error: {error}" if error else ""))

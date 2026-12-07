@@ -117,6 +117,16 @@ class Fold(unittest.TestCase):
         self.write("\n" + jsonl([MORE[0]]), "a")
         self.assertEqual(self.facts(cache), self.facts())
 
+    def test_small_chunks_give_the_same_facts(self):
+        self.write(jsonl(FIRST + MORE) + json.dumps(MORE[0]))  # last line still being written
+        cache = factcache.FactCache(self.cache_path)
+        with mock.patch.object(factcache, "CHUNK", 7):
+            chunked = self.facts(cache)
+        self.assertEqual(chunked, self.facts())
+        self.write("\n" + jsonl(MORE), "a")
+        with mock.patch.object(factcache, "CHUNK", 5):
+            self.assertEqual(self.facts(cache), self.facts())
+
     def test_unused_entries_are_dropped_on_save(self):
         self.write(jsonl(FIRST))
         cache = factcache.FactCache(self.cache_path)

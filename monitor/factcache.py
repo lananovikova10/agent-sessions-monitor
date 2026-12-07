@@ -12,6 +12,7 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TAIL = 64  # bytes before the saved offset that must still match for a resume
+CHUNK = 4 << 20  # bytes read at a time
 
 
 def code_version() -> str:
@@ -114,13 +115,19 @@ def fold(path: str, kind: str, step, cache: FactCache | None = None) -> dict:
             if fh.read(saved["offset"] - start).decode("latin-1") == saved["tail"]:
                 state, offset = copy.deepcopy(saved["state"]), saved["offset"]
         fh.seek(offset)
-        data = fh.read(max(size - offset, 0))
-        cut = data.rfind(b"\n") + 1
-        rest = data[cut:]
-        if cut:
-            for raw in data[:cut - 1].split(b"\n"):
-                step(state, raw.decode("utf-8", errors="replace"))
-        offset += cut
+        rest, left = b"", max(size - offset, 0)
+        while left > 0:  # in chunks, so a large transcript doesn't sit in memory twice
+            chunk = fh.read(min(CHUNK, left))
+            if not chunk:
+                break
+            left -= len(chunk)
+            data = rest + chunk
+            cut = data.rfind(b"\n") + 1
+            if cut:
+                for raw in data[:cut - 1].split(b"\n"):
+                    step(state, raw.decode("utf-8", errors="replace"))
+                offset += cut
+            rest = data[cut:]
         if cache is not None and (not saved or saved["sig"] != sig or saved["offset"] != offset):
             start = max(offset - TAIL, 0)
             fh.seek(start)
