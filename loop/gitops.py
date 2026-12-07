@@ -1,0 +1,201 @@
+"""git and GitHub operations the orchestrator does itself (agents never push, open PRs or merge)."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+
+# Pipelines share one .git: serialize the commands that take repository-wide locks.
+_GIT_LOCK = threading.Lock()
+_LOCKING = {"fetch", "worktree", "push", "tag", "branch"}
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def sh(args: list[str], cwd: str, timeout: int = 300, check: bool = True, input: str | None = None) -> str:
+    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input)
+    if check and proc.returncode != 0:
+        raise GitError(f"{' '.join(args[:4])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:800]}")
+    return proc.stdout.strip()
+
+
+def git(cwd: str, *args: str, check: bool = True, timeout: int = 300) -> str:
+    if args and args[0] in _LOCKING:
+        with _GIT_LOCK:
+            return sh(["git", *args], cwd, timeout=timeout, check=check)
+    return sh(["git", *args], cwd, timeout=timeout, check=check)
+
+
+def gh(cwd: str, *args: str, check: bool = True, input: str | None = None, timeout: int = 300) -> str:
+    return sh(["gh", *args], cwd, timeout=timeout, check=check, input=input)
+
+
+# --------------------------------------------------------------------------- worktrees and branches
+
+def ensure_worktree(root: str, path: str, branch: str) -> None:
+    if os.path.isdir(path):
+        return
+    git(root, "fetch", "--quiet", "origin")
+    remote = git(root, "ls-remote", "--heads", "origin", branch)
+    if remote:
+        git(root, "worktree", "add", "-B", branch, path, f"origin/{branch}")
+    else:
+        git(root, "worktree", "add", "-B", branch, path, "origin/main")
+
+
+def remove_worktree(root: str, path: str, branch: str) -> None:
+    git(root, "worktree", "remove", "--force", path, check=False)
+    git(root, "branch", "-D", branch, check=False)
+    git(root, "worktree", "prune", check=False)
+
+
+def head(cwd: str) -> str:
+    return git(cwd, "rev-parse", "HEAD")
+
+
+def commits_ahead(cwd: str) -> int:
+    git(cwd, "fetch", "--quiet", "origin")
+    return int(git(cwd, "rev-list", "--count", "origin/main..HEAD") or 0)
+
+
+def commit_leftovers(cwd: str) -> bool:
+    """Commit changes the developer left uncommitted. Returns True if it made a commit."""
+    if not git(cwd, "status", "--porcelain"):
+        return False
+    git(cwd, "add", "-A")
+    git(cwd, "commit", "-m", "Commit remaining changes from the developer agent")
+    return True
+
+
+def diff_vs_main(cwd: str, limit: int = 60000) -> str:
+    d = git(cwd, "diff", "origin/main...HEAD")
+    return d if len(d) <= limit else d[:limit] + f"\n… diff truncated ({len(d)} chars total)"
+
+
+def changed_files(cwd: str) -> list[str]:
+    return [x for x in git(cwd, "diff", "--name-only", "origin/main...HEAD").splitlines() if x]
+
+
+def up_to_date_with_main(cwd: str) -> bool:
+    git(cwd, "fetch", "--quiet", "origin")
+    return subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd=cwd).returncode == 0
+
+
+def merge_main(cwd: str) -> bool:
+    """Merge origin/main into the branch. Returns False (and aborts) on conflicts."""
+    proc = subprocess.run(["git", "merge", "--no-edit", "origin/main"], cwd=cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        subprocess.run(["git", "merge", "--abort"], cwd=cwd, capture_output=True)
+        return False
+    return True
+
+
+def push(cwd: str, branch: str) -> None:
+    git(cwd, "push", "--quiet", "--force-with-lease", "-u", "origin", f"HEAD:refs/heads/{branch}", timeout=180)
+
+
+# --------------------------------------------------------------------------- pull requests
+
+def ensure_label(root: str, repo: str, name: str, color: str, desc: str) -> None:
+    gh(root, "label", "create", name, "--repo", repo, "--color", color, "--description", desc, "--force", check=False)
+
+
+def create_pr(cwd: str, repo: str, branch: str, title: str, body: str) -> int:
+    existing = gh(cwd, "pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--json", "number")
+    if json.loads(existing or "[]"):
+        return json.loads(existing)[0]["number"]
+    url = gh(cwd, "pr", "create", "--repo", repo, "--base", "main", "--head", branch, "--title", title,
+             "--body-file", "-", input=body)
+    return int(url.rstrip("/").rsplit("/", 1)[1])
+
+
+def pr_state(cwd: str, repo: str, pr: int) -> dict:
+    return json.loads(gh(cwd, "pr", "view", str(pr), "--repo", repo, "--json", "state,headRefOid,url,mergeCommit"))
+
+
+def wait_checks(cwd: str, repo: str, pr: int, sha: str, timeout_min: float, log=None) -> tuple[str, list[dict]]:
+    """Wait for all checks on the PR head. Returns ("pass" | "fail" | "none" | "timeout", checks)."""
+    deadline, first_seen = time.time() + timeout_min * 60, None
+    started = time.time()
+    while time.time() < deadline:
+        out = gh(cwd, "pr", "checks", str(pr), "--repo", repo, "--json", "name,state,bucket,link", check=False)
+        try:
+            checks = json.loads(out) if out else []
+        except json.JSONDecodeError:
+            checks = []
+        current = head_matches(cwd, repo, pr, sha)
+        if checks and current:
+            first_seen = first_seen or time.time()
+            buckets = {c.get("bucket") for c in checks}
+            if "pending" not in buckets:
+                failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
+                return ("fail" if failed else "pass"), checks
+        elif time.time() - started > 300:
+            return "none", []
+        time.sleep(20)
+    return "timeout", []
+
+
+def head_matches(cwd: str, repo: str, pr: int, sha: str) -> bool:
+    try:
+        return pr_state(cwd, repo, pr).get("headRefOid") == sha
+    except GitError:
+        return False
+
+
+def failed_logs(cwd: str, repo: str, branch: str, sha: str, limit_lines: int = 250) -> str:
+    runs = json.loads(gh(cwd, "run", "list", "--repo", repo, "--branch", branch, "--limit", "10",
+                         "--json", "databaseId,headSha,conclusion,name") or "[]")
+    out = []
+    for r in runs:
+        if r.get("headSha") == sha and r.get("conclusion") in ("failure", "cancelled", "timed_out"):
+            text = gh(cwd, "run", "view", str(r["databaseId"]), "--repo", repo, "--log-failed", check=False)
+            lines = text.splitlines()[-limit_lines:]
+            out.append(f"## Workflow {r.get('name')} (run {r['databaseId']})\n" + "\n".join(lines))
+    return "\n\n".join(out) or "No failed-step logs found; check the PR's checks page."
+
+
+def post_review(cwd: str, repo: str, pr: int, sha: str, round_no: int, max_rounds: int, review: dict,
+                extra: str = "", force_changes: bool = False) -> None:
+    """Post the reviewer's result as a PR review (event COMMENT: the same account can't approve its own PR)."""
+    approved = review["verdict"] == "approve" and not force_changes
+    verdict = "Approved" if approved else "Changes requested"
+    body = (f"**AFCC reviewer · round {round_no}/{max_rounds} · {verdict}**\n\n{review['summary']}{extra}")
+    inline = [{"path": c["path"], "line": max(1, int(c["line"])), "side": "RIGHT",
+               "body": f"**{c['severity']}** · {c['body']}"} for c in review.get("comments") or []]
+    payload = {"body": body, "event": "COMMENT", "commit_id": sha, "comments": inline}
+    ok = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/pulls/{pr}/reviews", "--input", "-"],
+                        cwd=cwd, input=json.dumps(payload), capture_output=True, text=True).returncode == 0
+    if not ok:  # a line outside the diff makes GitHub reject inline comments; fall back to one body
+        listed = "\n".join(f"- `{c['path']}:{c['line']}` **{c['severity']}** · {c['body']}"
+                           for c in review.get("comments") or [])
+        payload = {"body": body + (f"\n\n{listed}" if listed else ""), "event": "COMMENT", "commit_id": sha}
+        subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/pulls/{pr}/reviews", "--input", "-"],
+                       cwd=cwd, input=json.dumps(payload), capture_output=True, text=True, check=True)
+
+
+def comment(cwd: str, repo: str, pr: int, body: str) -> None:
+    gh(cwd, "pr", "comment", str(pr), "--repo", repo, "--body-file", "-", input=body, check=False)
+
+
+def add_label(cwd: str, repo: str, pr: int, label: str) -> None:
+    gh(cwd, "pr", "edit", str(pr), "--repo", repo, "--add-label", label, check=False)
+
+
+def merge_pr(cwd: str, repo: str, pr: int, sha: str) -> str:
+    """Squash-merge, but only if the head is still the commit CI and the reviewer saw. Returns the merge commit."""
+    gh(cwd, "pr", "merge", str(pr), "--repo", repo, "--squash", "--match-head-commit", sha)
+    for _ in range(10):
+        st = pr_state(cwd, repo, pr)
+        if st.get("state") == "MERGED" and st.get("mergeCommit"):
+            return st["mergeCommit"]["oid"]
+        time.sleep(3)
+    raise GitError(f"PR #{pr} did not report a merge commit")
+
+
+def delete_remote_branch(cwd: str, branch: str) -> None:
+    git(cwd, "push", "--quiet", "origin", "--delete", branch, check=False)

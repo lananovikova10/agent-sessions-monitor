@@ -1,0 +1,58 @@
+# Improvement loop: a coordinator picks tickets from Linear, developer agents build them in their own
+# worktrees and branches, a reviewer agent reviews each PR, and green, approved PRs are merged and released.
+# Started by launchd (install-loop.sh) every `interval_hours`.
+
+[loop]
+interval_hours = 8
+max_developers = 3            # pipelines (one developer agent each) running at the same time
+max_review_rounds = 3         # reviewer passes per PR; still not approved after the last one -> needs-human
+max_ci_rounds = 4             # CI fix attempts per PR before it is parked as needs-human
+run_time_limit_hours = 7      # a run stops starting new steps after this; unfinished work resumes next run
+linear_team = "LAN"
+linear_project = "Agent Flight Control Center"
+github_repo = "lananovikova10/agent-sessions-monitor"
+branch_prefix = "afcc/"
+# Tickets with these labels are never taken into development.
+skip_labels = ["needs-decision", "needs-human"]
+# Developer agents may not change these paths (the loop must not edit its own guard rails).
+protected_paths = ["loop/", "run-loop.sh", "install-loop.sh", ".github/"]
+
+# Linear status names for the board columns.
+[status]
+backlog = "Backlog"
+todo = "Todo"
+in_progress = "In Progress"
+review = "In Review"
+done = "Done"
+canceled = "Canceled"
+
+[models]
+coordinator = "sonnet"
+developer = "opus"
+reviewer = "opus"
+clerk = "haiku"               # Linear status moves, comments, screenshot uploads
+bughunter = "sonnet"
+
+# Spending cap per agent call (claude -p --max-budget-usd).
+[budget_usd]
+coordinator = 2
+developer = 8
+reviewer = 3
+clerk = 0.5
+bughunter = 3
+
+[timeouts_min]
+coordinator = 20
+developer = 60
+reviewer = 20
+clerk = 5
+bughunter = 25
+ci_wait = 30
+
+# Bug hunter: runs the dashboard in a headless browser (its own isolated Playwright MCP), tests the main
+# scenarios, takes screenshots and files bugs in Linear. Runs on each PR build that touches the dashboard or
+# menu bar code (before the reviewer), and on the live build after every release.
+[bughunter]
+enabled = true
+playwright_mcp = "@playwright/mcp@0.0.86"
+label = "bug-hunter"
