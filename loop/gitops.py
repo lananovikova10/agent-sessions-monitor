@@ -135,24 +135,39 @@ def pr_state(cwd: str, repo: str, pr: int) -> dict:
     return json.loads(gh(cwd, "pr", "view", str(pr), "--repo", repo, "--json", "state,headRefOid,url,mergeCommit"))
 
 
+CI_APP = "github-actions"
+PASSING = {"success", "neutral", "skipped"}
+
+
+def ci_verdict(runs: list[dict]) -> str:
+    """'pending' | 'pass' | 'fail' for the GitHub Actions check runs of one commit."""
+    runs = [r for r in runs if (r.get("app") or {}).get("slug", CI_APP) == CI_APP]
+    if not runs or any(r.get("status") != "completed" for r in runs):
+        return "pending"
+    return "pass" if all(r.get("conclusion") in PASSING for r in runs) else "fail"
+
+
+def commit_checks(cwd: str, repo: str, sha: str) -> list[dict]:
+    out = gh(cwd, "api", f"repos/{repo}/commits/{sha}/check-runs?per_page=100", check=False)
+    try:
+        return json.loads(out).get("check_runs", []) if out else []
+    except json.JSONDecodeError:
+        return []
+
+
 def wait_checks(cwd: str, repo: str, pr: int, sha: str, timeout_min: float, log=None) -> tuple[str, list[dict]]:
-    """Wait for all checks on the PR head. Returns ("pass" | "fail" | "none" | "timeout", checks)."""
-    deadline, first_seen = time.time() + timeout_min * 60, None
-    started = time.time()
+    """Wait for CI on exactly this commit (not whatever the PR showed before the last push).
+    Returns ("pass" | "fail" | "none" | "timeout", checks)."""
+    deadline, started = time.time() + timeout_min * 60, time.time()
     while time.time() < deadline:
-        out = gh(cwd, "pr", "checks", str(pr), "--repo", repo, "--json", "name,state,bucket,link", check=False)
-        try:
-            checks = json.loads(out) if out else []
-        except json.JSONDecodeError:
-            checks = []
-        current = head_matches(cwd, repo, pr, sha)
-        if checks and current:
-            first_seen = first_seen or time.time()
-            buckets = {c.get("bucket") for c in checks}
-            if "pending" not in buckets:
-                failed = [c for c in checks if c.get("bucket") in ("fail", "cancel")]
-                return ("fail" if failed else "pass"), checks
-        elif time.time() - started > 300:
+        runs = commit_checks(cwd, repo, sha)
+        verdict = ci_verdict(runs)
+        checks = [{"name": r.get("name"), "bucket": {"pass": "pass", "fail": "fail"}.get(
+            "pass" if r.get("conclusion") in PASSING else "fail" if r.get("status") == "completed" else "",
+            "pending"), "link": r.get("html_url")} for r in runs]
+        if verdict in ("pass", "fail"):
+            return verdict, checks
+        if not runs and time.time() - started > 300:
             return "none", []
         time.sleep(20)
     return "timeout", []
