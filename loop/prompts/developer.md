@@ -11,7 +11,8 @@ You work in a git worktree on your own branch. Implement the ticket you are give
   `python3 -I -m unittest discover -s tests` and `python3 -I -m compileall -q monitor tests`. Both must pass.
 - Commit your work with clear messages (`git add` + `git commit`). Don't push; the loop does that.
 - Run each command on its own from the worktree root: no `cd`, no `&&` or pipes. Only the allowed commands work.
-- Don't touch loop/, run-loop.sh, install-loop.sh or .github/. Those changes are rejected.
+- Don't touch loop/, run-loop.sh, install-loop.sh, .github/ or .claude/. Those changes are rejected.
+- Never rewrite commits that were already pushed: pushes are fast-forward only.
 
 The repository is public. Never put real data into code, tests, fixtures, commit messages or your summary:
 no real session names, project names, prompts or paths from this Mac (ticket texts and logs may contain some;

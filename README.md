@@ -95,7 +95,11 @@ remove the label and move it to Todo.
 - Run now: `./run-loop.sh` (`--dry-run` shows the plan and changes nothing; `--only LAN-5` for one ticket).
 - Settings (limits, models, budgets, timeouts, status names): `loop/loop.toml`.
 - Log: `logs/loop.log`. State: `state/loop-state.json`. Bug-hunter runs and screenshots: `state/bughunt/`.
-- Guard rails: agents never push or merge; developers can't change `loop/`, `.github/` or the loop scripts;
+- Irreversible actions are forbidden three ways: GitHub rulesets (no bypass) keep `main` PR-only with green CI,
+  block force pushes and deletion of `main`, and protect `release-*` tags; `.claude/settings.json` denies
+  repository and release deletion, history rewrites and pushes to `main` in every Claude session here; the
+  orchestrator refuses the same commands in code. Rollbacks go through a revert PR.
+- Guard rails: agents never push or merge; developers can't change `loop/`, `.github/`, `.claude/` or the loop scripts;
   every change is checked for real session names and local paths before it goes to this public repo; the bug
   hunter's browser can only reach the local test server; each agent call has a spending cap.
 - Merges wait while this checkout has local edits or isn't on `main`, because releases deploy from it.

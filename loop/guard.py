@@ -63,7 +63,8 @@ def protected_changes(files: list[str], protected: list[str]) -> list[str]:
     return [f for f in files if any(f == p or (p.endswith("/") and f.startswith(p)) for p in protected)]
 
 
-def check(worktree: str, root: str, files: list[str], protected: list[str], extra_text: str = "") -> list[str]:
+def check(worktree: str, root: str, files: list[str], protected: list[str], extra_text: str = "",
+          rewrite_base: str = "origin/main") -> list[str]:
     """Problems that block a push, phrased as instructions for the developer agent."""
     problems = []
     bad = protected_changes(files, protected)
@@ -74,6 +75,7 @@ def check(worktree: str, root: str, files: list[str], protected: list[str], extr
     if leaks:
         problems.append(f"{len(leaks)} real session or project names, or the home folder path, appear in your "
                         "added lines or commit messages. This repo is public: replace them with made-up examples "
-                        "and rewrite the branch commits (git reset --soft origin/main, then commit again). Matches (do not copy them anywhere): "
+                        f"and redo your unpushed commits (git reset --soft {rewrite_base}, then commit again; pushed "
+                        "commits can't be rewritten). Matches (do not copy them anywhere): "
                         + "; ".join(leaks[:20]))
     return problems

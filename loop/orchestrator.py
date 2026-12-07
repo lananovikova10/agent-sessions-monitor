@@ -314,7 +314,8 @@ class Loop:
             return None
         for _ in range(2):  # guard problems get two fix attempts
             problems = guard.check(p["worktree"], ROOT, gitops.changed_files(p["worktree"]),
-                                   self.L["protected_paths"])
+                                   self.L["protected_paths"],
+                                   rewrite_base=f"origin/{p['branch']}" if p.get("pr") else "origin/main")
             if not problems:
                 return out
             self.note(p, f"push blocked by guard ({len(problems)} problems); developer fixes")
@@ -558,8 +559,9 @@ class Loop:
             log.warning("screenshot upload failed: %s", exc)
 
     def rollback(self, rec: dict, reason: str, new_tickets: list[str]) -> None:
-        res = release.rollback(ROOT, rec["merge_sha"], log)
+        res = release.rollback(ROOT, self.repo, rec["merge_sha"], rec["tag"], self.cfg["timeouts_min"]["ci_wait"], log)
         rec["status"], rec["rolled_back_at"], rec["revert_sha"] = "rolled_back", time.time(), res["revert"]
+        rec["revert_pr"] = res["pr"]
         release.tag_release(ROOT, self.repo, res["revert"], f"Roll back {rec['tag']} ({rec['ticket']})",
                             f"Reverts {rec['merge_sha'][:8]} from PR #{rec['pr']}.\n\nReason: {reason}")
         fixes = f" Fix tickets: {', '.join(new_tickets)}." if new_tickets else ""

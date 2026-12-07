@@ -99,6 +99,36 @@ class Hunt(unittest.TestCase):
         self.assertTrue(origins.startswith("http://127.0.0.1:4321;"))
 
 
+class Forbidden(unittest.TestCase):
+    REFUSED = [
+        "git push --force origin afcc/lan-5", "git push -f origin afcc/x", "git push --force-with-lease origin x",
+        "git push origin +afcc/x", "git push origin main", "git push --quiet origin HEAD:main",
+        "git push origin HEAD:refs/heads/main", "git push origin --delete release-20261207-215113",
+        "git push origin :refs/tags/release-1", "git rebase origin/main", "git reset --hard HEAD~1",
+        "git commit --amend -m x", "git tag -d release-1", "gh repo delete lananovikova10/x --yes",
+        "gh release delete release-1", "gh api -X DELETE repos/o/r", "gh api --method DELETE repos/o/r/releases/1",
+        "gh api -X PUT repos/o/r/rulesets/1", "gh api repos/o/r/branches/main/protection",
+    ]
+    ALLOWED = [
+        "git push --quiet -u origin HEAD:refs/heads/afcc/lan-5", "git push --quiet origin --delete afcc/lan-5",
+        "git push --quiet origin release-20261207-215113", "git fetch --quiet origin",
+        "git worktree remove --force /tmp/x", "git reset --soft origin/afcc/lan-5", "git merge --ff-only origin/main",
+        "gh pr merge 3 --repo o/r --squash --match-head-commit abc", "gh label create needs-human --force",
+        "gh api repos/o/r/commits/abc/check-runs?per_page=100", "gh release create release-1 --notes-file -",
+    ]
+
+    def test_refused(self):
+        import gitops
+        for cmd in self.REFUSED:
+            with self.assertRaises(gitops.GitError, msg=cmd):
+                gitops.refuse_forbidden(cmd.split())
+
+    def test_allowed(self):
+        import gitops
+        for cmd in self.ALLOWED:
+            gitops.refuse_forbidden(cmd.split())
+
+
 class CiVerdict(unittest.TestCase):
     def test_verdicts(self):
         import gitops

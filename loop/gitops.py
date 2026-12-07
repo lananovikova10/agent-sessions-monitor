@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -27,8 +28,32 @@ def is_transient(text: str) -> bool:
     return any(t in low for t in TRANSIENT)
 
 
+# Irreversible actions the loop must never take, whatever code path asks for them. GitHub rulesets on
+# main and release-* tags enforce the same server-side; this is the second line of defence.
+FORBIDDEN = [
+    (r"^git push\b.*(--force|--force-with-lease|--mirror|\s-f\b|\s\+\S)", "force push (rewrites history)"),
+    (r"^git push\b.*(\s|:)(refs/heads/)?main(\s|$)", "push directly to main"),
+    (r"^git push\b.*(--delete\b.*(refs/tags/|release-)|\s:(refs/tags/|release-))", "delete a release tag"),
+    (r"^git (rebase|filter-branch|filter-repo)\b|^git reset --hard\b|^git commit\b.*--amend|"
+     r"^git reflog (expire|delete)\b|^git update-ref -d\b", "rewrite history"),
+    (r"^git tag (-d|--delete|-f|--force)\b", "delete or move a tag"),
+    (r"^gh repo (delete|archive|rename)\b|^gh repo edit\b.*--visibility", "delete or change the repository"),
+    (r"^gh release (delete|delete-asset|edit)\b", "delete or change a release"),
+    (r"^gh api\b.*(-X\s*|--method[\s=]+)DELETE\b", "DELETE through the GitHub API"),
+    (r"^gh api\b.*(/rulesets|/protection)", "change the repository's guard rails"),
+]
+
+
+def refuse_forbidden(args: list[str]) -> None:
+    cmd = " ".join(args)
+    for pattern, what in FORBIDDEN:
+        if re.search(pattern, cmd):
+            raise GitError(f"refused: {what}: {cmd[:200]}")
+
+
 def sh(args: list[str], cwd: str, timeout: int = 300, check: bool = True, input: str | None = None,
        retries: int = 3) -> str:
+    refuse_forbidden(args)
     for attempt in range(retries):
         proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input)
         if proc.returncode == 0 or not check:
@@ -113,7 +138,7 @@ def merge_main(cwd: str) -> bool:
 
 
 def push(cwd: str, branch: str) -> None:
-    git(cwd, "push", "--quiet", "--force-with-lease", "-u", "origin", f"HEAD:refs/heads/{branch}", timeout=180)
+    git(cwd, "push", "--quiet", "-u", "origin", f"HEAD:refs/heads/{branch}", timeout=180)
 
 
 # --------------------------------------------------------------------------- pull requests
@@ -201,6 +226,7 @@ def post_review(cwd: str, repo: str, pr: int, sha: str, round_no: int, max_round
     inline = [{"path": c["path"], "line": max(1, int(c["line"])), "side": "RIGHT",
                "body": f"**{c['severity']}** · {c['body']}"} for c in review.get("comments") or []]
     payload = {"body": body, "event": "COMMENT", "commit_id": sha, "comments": inline}
+    refuse_forbidden(["gh", "api", "-X", "POST", f"repos/{repo}/pulls/{pr}/reviews"])
     ok = subprocess.run(["gh", "api", "-X", "POST", f"repos/{repo}/pulls/{pr}/reviews", "--input", "-"],
                         cwd=cwd, input=json.dumps(payload), capture_output=True, text=True).returncode == 0
     if not ok:  # a line outside the diff makes GitHub reject inline comments; fall back to one body

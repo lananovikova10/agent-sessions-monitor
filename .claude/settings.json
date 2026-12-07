@@ -1,0 +1,51 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(gh repo delete:*)",
+      "Bash(gh repo archive:*)",
+      "Bash(gh repo rename:*)",
+      "Bash(gh repo edit*--visibility*)",
+      "Bash(gh release delete:*)",
+      "Bash(gh release delete-asset:*)",
+      "Bash(gh release edit:*)",
+      "Bash(gh api*-X DELETE*)",
+      "Bash(gh api*-XDELETE*)",
+      "Bash(gh api*--method DELETE*)",
+      "Bash(gh api*--method=DELETE*)",
+      "Bash(gh api*rulesets*)",
+      "Bash(gh api*/protection*)",
+
+      "Bash(git tag -d:*)",
+      "Bash(git tag --delete:*)",
+      "Bash(git tag -f:*)",
+      "Bash(git tag --force:*)",
+      "Bash(git push*--delete*refs/tags/*)",
+      "Bash(git push*--delete*release-*)",
+      "Bash(git push*:refs/tags/*)",
+      "Bash(git push* :release-*)",
+
+      "Bash(git push*--force*)",
+      "Bash(git push*--mirror*)",
+      "Bash(git push* -f*)",
+      "Bash(git push* +*)",
+      "Bash(git rebase:*)",
+      "Bash(git reset --hard*)",
+      "Bash(git commit*--amend*)",
+      "Bash(git filter-branch:*)",
+      "Bash(git filter-repo:*)",
+      "Bash(git reflog expire:*)",
+      "Bash(git reflog delete:*)",
+      "Bash(git update-ref -d*)",
+      "Bash(git gc*--prune*)",
+
+      "Bash(git push* main)",
+      "Bash(git push* main *)",
+      "Bash(git push*:main)",
+      "Bash(git push*:main *)",
+      "Bash(git push*refs/heads/main*)",
+
+      "Edit(/.claude/settings.json)",
+      "Write(/.claude/settings.json)"
+    ]
+  }
+}
