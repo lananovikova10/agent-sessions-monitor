@@ -92,6 +92,24 @@ class Hunt(unittest.TestCase):
         self.assertTrue(origins.startswith("http://127.0.0.1:4321;"))
 
 
+class CiVerdict(unittest.TestCase):
+    def test_verdicts(self):
+        import gitops
+        gha = {"slug": "github-actions"}
+        self.assertEqual(gitops.ci_verdict([]), "pending")
+        self.assertEqual(gitops.ci_verdict([{"app": gha, "status": "in_progress"}]), "pending")
+        self.assertEqual(gitops.ci_verdict([{"app": gha, "status": "completed", "conclusion": "success"}]), "pass")
+        self.assertEqual(gitops.ci_verdict([{"app": gha, "status": "completed", "conclusion": "success"},
+                                            {"app": gha, "status": "completed", "conclusion": "failure"}]), "fail")
+
+    def test_other_apps_are_ignored(self):
+        import gitops
+        runs = [{"app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success"},
+                {"app": {"slug": "netlify"}, "status": "queued"}]
+        self.assertEqual(gitops.ci_verdict(runs), "pass")
+        self.assertEqual(gitops.ci_verdict(runs[1:]), "pending")
+
+
 class Transient(unittest.TestCase):
     def test_network_and_api_blips_are_transient(self):
         import gitops
