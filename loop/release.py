@@ -107,10 +107,10 @@ def rollback(root: str, repo: str, merge_sha: str, tag: str, ci_wait_min: float,
                               f"Reverts {merge_sha[:8]}, released as {tag}, because the post-release check found "
                               "it broke the product.\n\n_Opened by the AFCC improvement loop._")
         sha = gitops.head(wt)
-        result, _ = gitops.wait_checks(root, repo, pr, sha, ci_wait_min)
-        if result != "pass":
-            raise GitError(f"rollback PR #{pr}: CI is {result}; merge it by hand once it's green")
-        revert_sha = gitops.merge_pr(root, repo, pr, sha)
+        gitops.set_review_status(root, repo, sha, "success", f"Rollback of {tag}: revert, no review needed")
+        state, revert_sha = gitops.wait_merged(root, repo, pr, ci_wait_min + 10)
+        if state != "merged":
+            raise GitError(f"rollback PR #{pr} wasn't merged by GitHub ({state}); check CI and the Auto-merge run")
     finally:
         gitops.remove_worktree(root, wt, branch)
     gitops.delete_remote_branch(root, branch)

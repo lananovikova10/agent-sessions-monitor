@@ -108,12 +108,13 @@ class Forbidden(unittest.TestCase):
         "git commit --amend -m x", "git tag -d release-1", "gh repo delete lananovikova10/x --yes",
         "gh release delete release-1", "gh api -X DELETE repos/o/r", "gh api --method DELETE repos/o/r/releases/1",
         "gh api -X PUT repos/o/r/rulesets/1", "gh api repos/o/r/branches/main/protection",
+        "gh pr merge 3 --repo o/r --squash --match-head-commit abc",
     ]
     ALLOWED = [
         "git push --quiet -u origin HEAD:refs/heads/afcc/lan-5", "git push --quiet origin --delete afcc/lan-5",
         "git push --quiet origin release-20261207-215113", "git fetch --quiet origin",
         "git worktree remove --force /tmp/x", "git reset --soft origin/afcc/lan-5", "git merge --ff-only origin/main",
-        "gh pr merge 3 --repo o/r --squash --match-head-commit abc", "gh label create needs-human --force",
+        "gh label create needs-human --force", "gh api -X POST repos/o/r/statuses/abc -f state=success",
         "gh api repos/o/r/commits/abc/check-runs?per_page=100", "gh release create release-1 --notes-file -",
     ]
 

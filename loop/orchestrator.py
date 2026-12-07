@@ -4,7 +4,7 @@ pipeline through develop -> CI -> review (max rounds) -> merge -> release -> pos
 Started by launchd every 8 hours (install-loop.sh), or by hand: ./run-loop.sh [--dry-run] [--only LAN-5]
 
 Pipeline stages, saved in state/loop-state.json so an interrupted run resumes:
-  develop -> ci -> review -> merge -> released | rolled_back
+  develop -> ci -> review -> merge (GitHub merges) -> release -> released | rolled_back
   any stage -> parked (needs a human; labelled needs-human in Linear and on the PR)
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ ROOT = os.path.dirname(HERE)
 STATE_DIR = os.path.join(ROOT, "state")
 STATE_PATH = os.path.join(STATE_DIR, "loop-state.json")
 WT_DIR = os.path.join(ROOT, ".worktrees")
-ACTIVE = ("develop", "ci", "review", "merge")
+ACTIVE = ("develop", "ci", "review", "merge", "release")
 
 log = logging.getLogger("loop")
 
@@ -274,7 +274,8 @@ class Loop:
     # ---- pipeline
     def run_pipeline(self, p: dict) -> None:
         threading.current_thread().name = p["id"]
-        steps = {"develop": self.develop, "ci": self.ci, "review": self.review, "merge": self.merge}
+        steps = {"develop": self.develop, "ci": self.ci, "review": self.review, "merge": self.merge,
+                 "release": self.release_stage}
         try:
             while p["stage"] in steps and not self.out_of_time():
                 if p.get("pr") and gitops.pr_state(ROOT, self.repo, p["pr"]).get("state") == "CLOSED":
@@ -408,6 +409,7 @@ class Loop:
         if not blocking(out) and not regressions:
             p["approved"], p["approved_sha"], p["stage"] = True, sha, "merge"
             return self.note(p, f"review round {rnd}: approved")
+        gitops.set_review_status(ROOT, self.repo, sha, "failure", f"Changes requested in review round {rnd}/{mx}")
         if rnd >= mx:
             return self.park(p, f"not approved after {rnd} review rounds")
         self.note(p, f"review round {rnd}: changes requested ({len(out['comments'])} comments, "
@@ -421,33 +423,53 @@ class Loop:
             p["stage"] = "ci"
 
     def merge(self, p: dict):
+        """Keep the approved branch up to date with main, post the approval, and wait for GitHub to merge."""
+        if not gitops.up_to_date_with_main(p["worktree"]):
+            if not gitops.merge_main(p["worktree"]):
+                p["approved"], p["stage"] = False, "ci"
+                out = self.dev_turn(p, "origin/main moved and now conflicts with your branch. Run "
+                                       "`git merge origin/main`, resolve the conflicts, run the tests, commit.")
+                if out:
+                    gitops.push(p["worktree"], p["branch"])
+                return
+            gitops.push(p["worktree"], p["branch"])
+            self.note(p, "merged origin/main into the branch; waiting for CI again")
+            sha = gitops.head(p["worktree"])
+            result, _ = gitops.wait_checks(ROOT, self.repo, p["pr"], sha, self.cfg["timeouts_min"]["ci_wait"])
+            if result != "pass":
+                p["approved"], p["stage"] = False, "ci"
+                return
+        sha = gitops.head(p["worktree"])
+        rnd = p["review_rounds"]
+        gitops.set_review_status(ROOT, self.repo, sha, "success", f"Approved in review round {rnd}/"
+                                 f"{self.L['max_review_rounds']}" + ("" if sha == p.get("approved_sha") else
+                                                                     ", then main merged in"))
+        self.note(p, f"approval posted on {sha[:8]}; waiting for GitHub to merge PR #{p['pr']}")
+        state, merge_sha = gitops.wait_merged(ROOT, self.repo, p["pr"], self.cfg["timeouts_min"]["merge_wait"])
+        if state == "merged":
+            p["merge_sha"], p["stage"] = merge_sha, "release"
+            return self.note(p, f"GitHub merged PR #{p['pr']} as {merge_sha[:8]}")
+        if state == "closed":
+            p["stage"] = "abandoned"
+            return self.note(p, "PR was closed without merging; pipeline stopped")
+        if not gitops.up_to_date_with_main(p["worktree"]):
+            return self.note(p, "main moved before GitHub merged; updating the branch again")
+        p["merge_waits"] = p.get("merge_waits", 0) + 1
+        if p["merge_waits"] >= 3:
+            return self.park(p, "approved and green, but GitHub's Auto-merge workflow didn't merge it; check its runs")
+        self.note(p, "approved and green, but not merged yet; checking again next run")
+        return "wait"
+
+    def release_stage(self, p: dict):
+        """GitHub merged the PR: deploy it from the live checkout, tag, check, and clean up."""
         ok, why = release.live_ready(ROOT)
         if not ok:
             if p.get("waiting_reason") != why:
                 p["waiting_reason"] = why
-                self.note(p, f"approved and green, but not merged: {why}. Retrying next run.")
+                self.note(p, f"merged, but not released yet: {why}. Retrying next run.")
             return "wait"
         with self.release_lock:
-            if not gitops.up_to_date_with_main(p["worktree"]):
-                if not gitops.merge_main(p["worktree"]):
-                    p["approved"], p["stage"] = False, "ci"
-                    out = self.dev_turn(p, "origin/main moved and now conflicts with your branch. Run "
-                                           "`git merge origin/main`, resolve the conflicts, run the tests, commit.")
-                    if out:
-                        gitops.push(p["worktree"], p["branch"])
-                    return
-                gitops.push(p["worktree"], p["branch"])
-                self.note(p, "merged origin/main into the branch; waiting for CI again")
-                sha = gitops.head(p["worktree"])
-                result, _ = gitops.wait_checks(ROOT, self.repo, p["pr"], sha, self.cfg["timeouts_min"]["ci_wait"])
-                if result != "pass":
-                    p["approved"], p["stage"] = False, "ci"
-                    return
-            sha = gitops.head(p["worktree"])
-            merge_sha = gitops.merge_pr(ROOT, self.repo, p["pr"], sha)
-            p["merge_sha"] = merge_sha
-            self.note(p, f"merged PR #{p['pr']} as {merge_sha[:8]}")
-            self.release(p, merge_sha)
+            self.release(p, p["merge_sha"])
         gitops.remove_worktree(ROOT, p["worktree"], p["branch"])
         gitops.delete_remote_branch(ROOT, p["branch"])
 
@@ -583,6 +605,11 @@ class Loop:
         p["stage"], p["parked_reason"] = "parked", reason
         self.note(p, f"parked: {reason}")
         if p.get("pr"):
+            try:
+                gitops.set_review_status(ROOT, self.repo, gitops.head(p["worktree"]), "failure",
+                                         "Stopped: needs a person")
+            except GitError:
+                pass
             gitops.ensure_label(ROOT, self.repo, "needs-human", "d93f0b", "The improvement loop needs a person here")
             gitops.add_label(ROOT, self.repo, p["pr"], "needs-human")
             gitops.comment(ROOT, self.repo, p["pr"], f"**AFCC loop stopped here:** {reason}")

@@ -41,6 +41,7 @@ FORBIDDEN = [
     (r"^gh release (delete|delete-asset|edit)\b", "delete or change a release"),
     (r"^gh api\b.*(-X\s*|--method[\s=]+)DELETE\b", "DELETE through the GitHub API"),
     (r"^gh api\b.*(/rulesets|/protection)", "change the repository's guard rails"),
+    (r"^gh pr merge\b", "merge a PR (GitHub's Auto-merge workflow does that)"),
 ]
 
 
@@ -245,15 +246,27 @@ def add_label(cwd: str, repo: str, pr: int, label: str) -> None:
     gh(cwd, "pr", "edit", str(pr), "--repo", repo, "--add-label", label, check=False)
 
 
-def merge_pr(cwd: str, repo: str, pr: int, sha: str) -> str:
-    """Squash-merge, but only if the head is still the commit CI and the reviewer saw. Returns the merge commit."""
-    gh(cwd, "pr", "merge", str(pr), "--repo", repo, "--squash", "--match-head-commit", sha)
-    for _ in range(10):
+REVIEW_CONTEXT = "afcc/review"
+
+
+def set_review_status(cwd: str, repo: str, sha: str, state: str, description: str) -> None:
+    """The reviewer's verdict as a commit status. The Auto-merge workflow merges on success + green CI."""
+    gh(cwd, "api", "-X", "POST", f"repos/{repo}/statuses/{sha}", "-f", f"state={state}",
+       "-f", f"context={REVIEW_CONTEXT}", "-f", f"description={description[:140]}")
+
+
+def wait_merged(cwd: str, repo: str, pr: int, timeout_min: float) -> tuple[str, str | None]:
+    """Wait for GitHub to merge the PR. Returns ("merged", merge sha) | ("closed", None) | ("open", None)."""
+    deadline = time.time() + timeout_min * 60
+    while True:
         st = pr_state(cwd, repo, pr)
         if st.get("state") == "MERGED" and st.get("mergeCommit"):
-            return st["mergeCommit"]["oid"]
-        time.sleep(3)
-    raise GitError(f"PR #{pr} did not report a merge commit")
+            return "merged", st["mergeCommit"]["oid"]
+        if st.get("state") == "CLOSED":
+            return "closed", None
+        if time.time() > deadline:
+            return "open", None
+        time.sleep(15)
 
 
 def delete_remote_branch(cwd: str, branch: str) -> None:

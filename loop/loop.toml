@@ -48,6 +48,7 @@ reviewer = 20
 clerk = 5
 bughunter = 25
 ci_wait = 30
+merge_wait = 15             # waiting for GitHub's Auto-merge workflow after approval
 
 # Bug hunter: runs the dashboard in a headless browser (its own isolated Playwright MCP), tests the main
 # scenarios, takes screenshots and files bugs in Linear. Runs on each PR build that touches the dashboard or

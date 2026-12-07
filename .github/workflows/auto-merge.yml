@@ -1,0 +1,52 @@
+name: Auto-merge
+# Merges an improvement-loop PR (branch afcc/*) as soon as, on its head commit:
+#   1. the reviewer approved it: commit status "afcc/review" = success, posted by the repository owner;
+#   2. every GitHub Actions check passed;
+#   3. the branch is up to date with main (the loop merges main in and re-runs CI first).
+# The loop itself never merges; it waits for this workflow and then releases.
+on:
+  status:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: read
+  checks: read
+concurrency:
+  group: auto-merge        # one merge at a time, so two PRs can't both merge against an old main
+  cancel-in-progress: false
+jobs:
+  merge:
+    if: >-
+      (github.event_name == 'status' && github.event.context == 'afcc/review' && github.event.state == 'success') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Merge if approved, green and up to date
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.event_name == 'status' && github.event.sha || github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          prs=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.state == "open"
+                  and .head.sha == $ENV.SHA and .base.ref == "main" and (.head.ref | startswith("afcc/"))
+                  and .head.repo.full_name == $ENV.REPO) | .number] | join(" ")')
+          if [ -z "$prs" ]; then echo "No open loop PR has $SHA as its head."; exit 0; fi
+          review=$(gh api "repos/$REPO/commits/$SHA/statuses?per_page=100" --jq \
+                   '[.[] | select(.context == "afcc/review")][0] | "\(.state) \(.creator.login)"')
+          if [ "$review" != "success $OWNER" ]; then echo "Not approved by the reviewer yet ($review)."; exit 0; fi
+          green=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" --jq \
+                  '[.check_runs[] | select(.app.slug == "github-actions")] | length > 0 and
+                   all(.status == "completed" and (.conclusion | IN("success", "neutral", "skipped")))')
+          if [ "$green" != "true" ]; then echo "CI isn't green on $SHA yet."; exit 0; fi
+          behind=$(gh api "repos/$REPO/compare/main...$SHA" --jq .behind_by)
+          if [ "$behind" != "0" ]; then echo "Branch is $behind commits behind main; the loop updates it."; exit 0; fi
+          for pr in $prs; do
+            echo "Merging PR #$pr at $SHA"
+            gh pr merge "$pr" --repo "$REPO" --squash --match-head-commit "$SHA"
+          done
