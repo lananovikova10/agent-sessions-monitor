@@ -31,6 +31,16 @@ class EndsWithQuestion(unittest.TestCase):
     def test_statement(self):
         self.assertFalse(collect._ends_with_question("All tests pass and the change is committed."))
 
+    def test_question_answered_in_the_same_message(self):
+        self.assertFalse(collect._ends_with_question("Why did it fail? Because the build path was wrong. Fixed now."))
+
+    def test_question_followed_by_options(self):
+        self.assertTrue(collect._ends_with_question("Which approach do you prefer?\n\n1. Retry\n2. Skip"))
+        self.assertTrue(collect._ends_with_question("Which approach?\n- **Retry**\n- **Skip**"))
+
+    def test_question_to_the_user_followed_by_a_note(self):
+        self.assertTrue(collect._ends_with_question("Done. Want me to open a PR? Tests pass locally."))
+
 
 class Classify(unittest.TestCase):
     def state(self, **kw):
@@ -68,6 +78,51 @@ class Classify(unittest.TestCase):
 
     def test_your_turn(self):
         self.assertEqual(self.state(), "your_turn")
+
+    def test_long_bash_without_hooks_is_working(self):
+        self.assertEqual(self.state(agent_status="busy", last_activity_ts=NOW - 10 * 60,
+                                    pending=[{"tool": "Bash", "since": NOW - 10 * 60}]), "working")
+
+
+class ClassifyWithHooks(unittest.TestCase):
+    BASH = [{"tool": "Bash", "since": NOW - 25 * 60, "summary": "rm -rf build/"}]
+
+    def classify(self, events, **kw):
+        kw = {"agent_status": "busy", "last_activity_ts": NOW - 25 * 60, "pending": self.BASH} | kw
+        return collect.classify(session(hook_events=events, **kw), NOW)
+
+    def test_permission_prompt_on_bash_is_blocked(self):
+        state, reason = self.classify({"permission": {"ts": NOW - 25 * 60 + 2, "message": "Needs permission"}})
+        self.assertEqual(state, "blocked")
+        self.assertIn("Bash", reason)
+        self.assertIn("rm -rf build/", reason)
+
+    def test_permission_prompt_within_a_minute(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 20}}, last_activity_ts=NOW - 25,
+                                 pending=[{"tool": "Bash", "since": NOW - 25}])
+        self.assertEqual(state, "blocked")
+
+    def test_permission_event_older_than_transcript_is_ignored(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 30 * 60}}, last_activity_ts=NOW - 60,
+                                 pending=[{"tool": "Bash", "since": NOW - 60}])
+        self.assertEqual(state, "working")
+
+    def test_ten_minute_test_run_is_not_blocked(self):
+        state, _ = self.classify({"stop": {"ts": NOW - 3600}}, last_activity_ts=NOW - 10 * 60,
+                                 pending=[{"tool": "Bash", "since": NOW - 10 * 60, "summary": "make test"}])
+        self.assertEqual(state, "working")
+
+    def test_stop_event_means_your_turn_not_stalled(self):
+        state, _ = self.classify({"stop": {"ts": NOW - 25 * 60 + 1}}, pending=[])
+        self.assertEqual(state, "your_turn")
+
+    def test_elicitation_is_blocked(self):
+        state, _ = self.classify({"asking": {"ts": NOW - 60}}, pending=[])
+        self.assertEqual(state, "blocked")
+
+    def test_exited_process_ignores_events(self):
+        state, _ = self.classify({"permission": {"ts": NOW}}, process="exited")
+        self.assertEqual(state, "ended")
 
 
 class Fingerprint(unittest.TestCase):
