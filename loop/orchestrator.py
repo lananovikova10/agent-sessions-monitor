@@ -331,8 +331,7 @@ class Loop:
         p["stage"] = "ci"
         self.note(p, f"opened PR #{p['pr']}")
         url = f"https://github.com/{self.repo}/pull/{p['pr']}"
-        self.clerk(f"On issue {p['id']}: add the comment \"Pull request opened: {url}\" and attach the link "
-                   f"{url} titled \"PR #{p['pr']}\".")
+        self.clerk(f"On issue {p['id']}: add the comment \"Pull request opened: {url}\".")
 
     def pr_body(self, p: dict, out: dict) -> str:
         changes = "\n".join(f"- {c}" for c in out.get("changes") or [])
@@ -347,8 +346,14 @@ class Loop:
             p["stage"] = "merge" if p.get("approved") else "review"
             self.note(p, f"CI green on {sha[:8]}")
             return
-        if result in ("none", "timeout"):
-            return self.park(p, "no CI checks reported" if result == "none" else "CI did not finish in time")
+        if result in ("none", "timeout"):  # usually a GitHub Actions outage or backlog: wait, don't park
+            p["ci_missing"] = p.get("ci_missing", 0) + 1
+            what = "no CI checks were reported" if result == "none" else "CI did not finish in time"
+            if p["ci_missing"] >= 3:
+                return self.park(p, f"{what}, {p['ci_missing']} runs in a row; check GitHub Actions")
+            self.note(p, f"{what} (GitHub Actions may be down); retrying next run")
+            return "wait"
+        p["ci_missing"] = 0
         if p["ci_rounds"] >= int(self.L["max_ci_rounds"]):
             return self.park(p, f"CI still failing after {p['ci_rounds']} fix attempts")
         p["ci_rounds"] += 1
