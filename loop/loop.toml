@@ -4,7 +4,7 @@
 
 [loop]
 interval_hours = 8
-max_developers = 3            # pipelines (one developer agent each) running at the same time
+max_developers = 1            # pipelines (one developer agent each) running at the same time; 1 while testing, then 3
 max_review_rounds = 3         # reviewer passes per PR; still not approved after the last one -> needs-human
 max_ci_rounds = 4             # CI fix attempts per PR before it is parked as needs-human
 run_time_limit_hours = 7      # a run stops starting new steps after this; unfinished work resumes next run
