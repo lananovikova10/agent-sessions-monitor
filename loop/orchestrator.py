@@ -133,13 +133,20 @@ class Loop:
         kw = dict(cwd=cwd, model=self.cfg["models"][key], budget=self.cfg["budget_usd"][key],
                   timeout_min=self.cfg["timeouts_min"][key], tools=tools, schema=schema, mcp=mcp,
                   mcp_config=mcp_config, log=log)
-        try:
-            out, sid, cost = agents.run(role, task, resume=resume, **kw)
-        except AgentError:
-            if not resume:
-                raise
-            log.warning("resuming session %s failed; starting a fresh %s session", resume, role)
-            out, sid, cost = agents.run(role, task, **kw)
+        for attempt in range(3):
+            try:
+                out, sid, cost = agents.run(role, task, resume=resume, **kw)
+                break
+            except AgentError as exc:
+                if gitops.is_transient(str(exc)) and attempt < 2:
+                    log.warning("%s agent hit a temporary error, retrying in %d s: %s", role, 60 * 3 ** attempt,
+                                str(exc)[:200])
+                    time.sleep(60 * 3 ** attempt)
+                    continue
+                if not resume or gitops.is_transient(str(exc)):
+                    raise
+                log.warning("resuming session %s failed; starting a fresh %s session", resume, role)
+                resume = None
         with self.lock:
             self.cost += cost
         return out, sid
@@ -258,8 +265,12 @@ class Loop:
                     break
                 self.save()
         except Exception as exc:  # one pipeline failing must not stop the others
-            log.exception("pipeline error")
-            self.park(p, f"loop error: {exc}")
+            if gitops.is_transient(str(exc)):
+                log.warning("temporary error at stage %s, resumes next run: %s", p["stage"], str(exc)[:300])
+                self.note(p, f"temporary error at stage {p['stage']}; resumes next run")
+            else:
+                log.exception("pipeline error")
+                self.park(p, f"loop error: {exc}")
         if self.out_of_time() and p["stage"] in ACTIVE:
             self.note(p, f"run time limit reached at stage {p['stage']}; continues next run")
 
@@ -268,6 +279,11 @@ class Loop:
                               schema=agents.DEVELOPER_SCHEMA, resume=p.get("dev_session"))
         p["dev_session"] = sid
         p["dev_summary"] = out
+        self.save()
+        return self.check_dev_work(p, out)
+
+    def check_dev_work(self, p: dict, out: dict) -> dict | None:
+        """After a developer turn: blocked? committed? guard clean? Returns the summary when ready to push."""
         if out["status"] == "blocked":
             self.park(p, f"developer is blocked: {out.get('blocked_reason') or out['summary']}")
             return None
@@ -291,10 +307,14 @@ class Loop:
 
     def develop(self, p: dict):
         gitops.ensure_worktree(ROOT, p["worktree"], p["branch"])
-        task = (f"Ticket {p['id']}: {p['title']}\n\n{p['description']}\n\n"
-                f"You are in a git worktree on branch {p['branch']}, based on origin/main. Implement the ticket, "
-                "add or update tests, run them, and commit.")
-        out = self.dev_turn(p, task)
+        if p.get("dev_summary", {}).get("status") == "done" and gitops.commits_ahead(p["worktree"]) > 0:
+            self.note(p, "developer's committed work found; continuing to push and PR without a new turn")
+            out = self.check_dev_work(p, p["dev_summary"])
+        else:
+            task = (f"Ticket {p['id']}: {p['title']}\n\n{p['description']}\n\n"
+                    f"You are in a git worktree on branch {p['branch']}, based on origin/main. Implement the "
+                    "ticket, add or update tests, run them, and commit.")
+            out = self.dev_turn(p, task)
         if not out:
             return
         gitops.push(p["worktree"], p["branch"])
