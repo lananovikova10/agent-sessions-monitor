@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 
+import gitops
 from gitops import GitError, gh, git
 
 REINSTALL = {"install.sh": ["./install.sh"], "install-menubar.sh": ["./install-menubar.sh"],
@@ -87,17 +88,34 @@ def tag_release(root: str, repo: str, sha: str, title: str, notes: str) -> str:
     return tag
 
 
-def rollback(root: str, merge_sha: str, log=None) -> dict:
-    """Revert one squash-merge commit on main, push it, redeploy and smoke-test."""
+def rollback(root: str, repo: str, merge_sha: str, tag: str, ci_wait_min: float, log=None) -> dict:
+    """Revert one squash-merge commit through a pull request (main only changes through PRs), wait for CI,
+    merge it, redeploy and smoke-test."""
     ok, why = live_ready(root)
     if not ok:
         raise GitError(f"can't roll back: {why}")
-    git(root, "merge", "--ff-only", "--quiet", "origin/main")
-    proc = subprocess.run(["git", "revert", "--no-edit", merge_sha], cwd=root, capture_output=True, text=True)
-    if proc.returncode != 0:
-        subprocess.run(["git", "revert", "--abort"], cwd=root, capture_output=True)
-        raise GitError(f"revert of {merge_sha[:8]} has conflicts; roll back by hand")
-    git(root, "push", "--quiet", "origin", "HEAD:main")
+    branch = f"afcc/revert-{tag}"
+    wt = os.path.join(root, ".worktrees", f"revert-{tag}")
+    gitops.ensure_worktree(root, wt, branch)
+    try:
+        proc = subprocess.run(["git", "revert", "--no-edit", merge_sha], cwd=wt, capture_output=True, text=True)
+        if proc.returncode != 0:
+            subprocess.run(["git", "revert", "--abort"], cwd=wt, capture_output=True)
+            raise GitError(f"revert of {merge_sha[:8]} has conflicts; roll back by hand")
+        gitops.push(wt, branch)
+        pr = gitops.create_pr(wt, repo, branch, f"Roll back {tag}",
+                              f"Reverts {merge_sha[:8]}, released as {tag}, because the post-release check found "
+                              "it broke the product.\n\n_Opened by the AFCC improvement loop._")
+        sha = gitops.head(wt)
+        result, _ = gitops.wait_checks(root, repo, pr, sha, ci_wait_min)
+        if result != "pass":
+            raise GitError(f"rollback PR #{pr}: CI is {result}; merge it by hand once it's green")
+        revert_sha = gitops.merge_pr(root, repo, pr, sha)
+    finally:
+        gitops.remove_worktree(root, wt, branch)
+    gitops.delete_remote_branch(root, branch)
     if log:
-        log.info("rolled back %s", merge_sha[:8])
-    return {"revert": git(root, "rev-parse", "HEAD"), "smoke": smoke(root)}
+        log.info("rolled back %s through PR #%s", merge_sha[:8], pr)
+    git(root, "fetch", "--quiet", "origin")
+    git(root, "merge", "--ff-only", "--quiet", "origin/main")
+    return {"revert": revert_sha, "pr": pr, "smoke": smoke(root)}

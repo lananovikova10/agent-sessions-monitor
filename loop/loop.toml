@@ -15,7 +15,7 @@ branch_prefix = "afcc/"
 # Tickets with these labels are never taken into development.
 skip_labels = ["needs-decision", "needs-human"]
 # Developer agents may not change these paths (the loop must not edit its own guard rails).
-protected_paths = ["loop/", "run-loop.sh", "install-loop.sh", ".github/"]
+protected_paths = ["loop/", "run-loop.sh", "install-loop.sh", ".github/", ".claude/"]
 
 # Linear status names for the board columns.
 [status]
