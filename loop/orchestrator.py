@@ -219,7 +219,12 @@ class Loop:
         skipped = {s["id"] for s in out["skip"]}
         exclude = skipped | {p["id"] for p in active}
         ordered = order_candidates(out["candidates"], self.cfg, exclude)
-        if only:
+        if only:  # one ticket: resume its pipeline if it's in flight, else start it regardless of its status
+            mine = [p for p in active if p["id"] == only]
+            if mine:
+                log.info("--only %s: resuming its pipeline at stage %s", only, mine[0]["stage"])
+                return mine
+            active = []
             ordered = [c for c in ordered if c["id"] == only] or [{"id": only, "title": only, "status": "manual"}]
         picks = ordered[:max(0, int(self.L["max_developers"]) - len(active))]
         log.info("picked %s", [c["id"] for c in picks] or "nothing")
