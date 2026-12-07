@@ -96,6 +96,7 @@ def _strip(s: dict, a: dict) -> str:
   <div class="c-main">
     <div class="phase">{_label(state)}</div>
     <p class="headline">{_inline(a.get('headline') or s.get('reason') or '')}{stale}</p>
+    {f'<p class="needed"><span class="lbl">Needed from you</span> {_inline(a["needed_from_you"])}</p>' if a.get('needed_from_you') and a['needed_from_you'].strip().lower() != 'nothing' else ''}
     {instr}
     {f'<div class="prs">{prs}</div>' if prs else ''}
   </div>
@@ -121,6 +122,18 @@ def _flaps(n: int, width: int = 2) -> str:
     return "".join(f'<span class="flap">{d}</span>' for d in str(n).rjust(width, "0")[-width:])
 
 
+RULE_NEEDS_YOU = ("blocked", "question", "ready", "your_turn", "stalled")
+
+
+def needs_you(s: dict, a: dict) -> bool:
+    """AI verdict when the advice matches the session's current facts; otherwise the state rules."""
+    if s["state"] in ("ended", "not_found"):
+        return False
+    if a and a.get("fingerprint") == s.get("fingerprint") and a.get("needs_you") is not None:
+        return bool(a["needs_you"])
+    return s["state"] in RULE_NEEDS_YOU
+
+
 def next_check(now: float, hours: range, weekdays: set[int]) -> float:
     t = time.localtime(now)
     base = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, 0, 0, 0, 0, -1))
@@ -138,10 +151,7 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     needs, rest = [], []
     for s in sessions:
         a = advice.get(s["key"], {})
-        needs_you = a.get("needs_you")
-        if needs_you is None:
-            needs_you = s["state"] in ("blocked", "question", "ready", "your_turn", "stalled")
-        (needs if needs_you and s["state"] not in ("ended", "not_found") else rest).append((s, a))
+        (needs if needs_you(s, a) else rest).append((s, a))
     needs.sort(key=lambda p: (URGENCY_RANK.get(p[1].get("urgency"), 3), -(p[0].get("last_activity_ts") or 0)))
 
     counts: dict[str, int] = {}
@@ -291,6 +301,8 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
   display: flex; align-items: center; gap: 8px; }}
 .phase::before {{ content: ""; width: 8px; height: 8px; background: var(--c); border-radius: 1px; }}
 .headline {{ margin: 0; font-size: 15px; font-weight: 700; max-width: 72ch; }}
+.needed {{ margin: 0; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }}
+.needed .lbl {{ color: var(--c); filter: brightness(.8); }}
 .stale {{ margin-left: 8px; font: 11px var(--font-mono); color: #8a5a00; }}
 .instr {{ margin: 0; padding-left: 0; list-style: none; counter-reset: i; display: grid; gap: 3px; max-width: 80ch; }}
 .instr li {{ counter-increment: i; display: grid; grid-template-columns: 26px minmax(0, 1fr); }}

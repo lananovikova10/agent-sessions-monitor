@@ -45,3 +45,13 @@ advice_timeout_s = 300
 - The Air cloud reader handles the CLI's JSON generically and hasn't been tested on real output yet, because the sign-in had expired. Check the first sweep after `aircli login`.
 - Hermes is left out: its sessions are Telegram chats and cron jobs, not coding sessions.
 - Codex has no per-thread process status. A session counts as "working" while a turn is open in its rollout file.
+
+## Menu bar (SwiftBar)
+
+An airplane icon in the menu bar shows how many sessions are waiting on you. It turns red when one is blocked or asking you something.
+
+- **The menu:** sessions grouped by status. Each has a submenu with what's needed from you, the next steps, its last activity, its app and project, PR links, and "Copy resume command".
+- **Bottom of the menu:** open the dashboard, run a full sweep with advice now, or refresh.
+- **Freshness:** states refresh every minute and when you open the menu. They're read live and use no AI. Advice comes from the last hourly sweep. If a session changed after that sweep, the menu says its advice is older than its latest activity.
+- **Install:** `./install-menubar.sh` installs SwiftBar with Homebrew if needed and puts `afcc.1m.sh` in SwiftBar's plugin folder. `./install-menubar.sh --uninstall` removes the plugin.
+- **Start at login:** turn on SwiftBar → Preferences → Launch at login.
