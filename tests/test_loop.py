@@ -92,6 +92,22 @@ class Hunt(unittest.TestCase):
         self.assertTrue(origins.startswith("http://127.0.0.1:4321;"))
 
 
+class Transient(unittest.TestCase):
+    def test_network_and_api_blips_are_transient(self):
+        import gitops
+        for msg in ("fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+                    "clerk agent failed (success): API Error: 502 local proxy: upstream request failed",
+                    "HTTP 503: Service Unavailable", "API rate limit exceeded"):
+            self.assertTrue(gitops.is_transient(msg), msg)
+
+    def test_real_failures_are_not(self):
+        import gitops
+        for msg in ("CONFLICT (content): Merge conflict in monitor/render.py", "fatal: not a git repository",
+                    "developer agent failed (error_max_budget_usd)",
+                    "developer agent ran out of its 60-minute time limit"):
+            self.assertFalse(gitops.is_transient(msg), msg)
+
+
 class Guard(unittest.TestCase):
     def test_protected_paths(self):
         files = ["loop/orchestrator.py", "monitor/render.py", ".github/workflows/ci.yml", "run-loop.sh"]

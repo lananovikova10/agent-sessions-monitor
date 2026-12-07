@@ -59,7 +59,7 @@ def run(role: str, task: str, *, cwd: str, model: str, budget: float, timeout_mi
     try:
         proc = subprocess.run(cmd, input=task, capture_output=True, text=True, cwd=cwd, timeout=timeout_min * 60)
     except subprocess.TimeoutExpired as exc:
-        raise AgentError(f"{role} agent timed out after {timeout_min} min") from exc
+        raise AgentError(f"{role} agent ran out of its {timeout_min}-minute time limit") from exc
     try:
         env = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
@@ -69,8 +69,9 @@ def run(role: str, task: str, *, cwd: str, model: str, budget: float, timeout_mi
     if env.get("is_error") or not isinstance(out, dict):
         raise AgentError(f"{role} agent failed ({env.get('subtype')}): {str(env.get('result'))[:500]}")
     if log:
-        log.info("agent %s done in %.0fs, $%.2f, %s denied tool calls", role, (env.get("duration_ms") or 0) / 1000,
-                 cost, len(env.get("permission_denials") or []))
+        denied = [d.get("tool_name", "?") if isinstance(d, dict) else str(d) for d in env.get("permission_denials") or []]
+        log.info("agent %s done in %.0fs, $%.2f, %d denied tool calls%s", role, (env.get("duration_ms") or 0) / 1000,
+                 cost, len(denied), f" ({', '.join(denied)})" if denied else "")
     return out, env.get("session_id") or session, cost
 
 
