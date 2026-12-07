@@ -133,13 +133,20 @@ class Loop:
         kw = dict(cwd=cwd, model=self.cfg["models"][key], budget=self.cfg["budget_usd"][key],
                   timeout_min=self.cfg["timeouts_min"][key], tools=tools, schema=schema, mcp=mcp,
                   mcp_config=mcp_config, log=log)
-        try:
-            out, sid, cost = agents.run(role, task, resume=resume, **kw)
-        except AgentError:
-            if not resume:
-                raise
-            log.warning("resuming session %s failed; starting a fresh %s session", resume, role)
-            out, sid, cost = agents.run(role, task, **kw)
+        for attempt in range(3):
+            try:
+                out, sid, cost = agents.run(role, task, resume=resume, **kw)
+                break
+            except AgentError as exc:
+                if gitops.is_transient(str(exc)) and attempt < 2:
+                    log.warning("%s agent hit a temporary error, retrying in %d s: %s", role, 60 * 3 ** attempt,
+                                str(exc)[:200])
+                    time.sleep(60 * 3 ** attempt)
+                    continue
+                if not resume or gitops.is_transient(str(exc)):
+                    raise
+                log.warning("resuming session %s failed; starting a fresh %s session", resume, role)
+                resume = None
         with self.lock:
             self.cost += cost
         return out, sid
@@ -212,7 +219,12 @@ class Loop:
         skipped = {s["id"] for s in out["skip"]}
         exclude = skipped | {p["id"] for p in active}
         ordered = order_candidates(out["candidates"], self.cfg, exclude)
-        if only:
+        if only:  # one ticket: resume its pipeline if it's in flight, else start it regardless of its status
+            mine = [p for p in active if p["id"] == only]
+            if mine:
+                log.info("--only %s: resuming its pipeline at stage %s", only, mine[0]["stage"])
+                return mine
+            active = []
             ordered = [c for c in ordered if c["id"] == only] or [{"id": only, "title": only, "status": "manual"}]
         picks = ordered[:max(0, int(self.L["max_developers"]) - len(active))]
         log.info("picked %s", [c["id"] for c in picks] or "nothing")
@@ -258,8 +270,12 @@ class Loop:
                     break
                 self.save()
         except Exception as exc:  # one pipeline failing must not stop the others
-            log.exception("pipeline error")
-            self.park(p, f"loop error: {exc}")
+            if gitops.is_transient(str(exc)):
+                log.warning("temporary error at stage %s, resumes next run: %s", p["stage"], str(exc)[:300])
+                self.note(p, f"temporary error at stage {p['stage']}; resumes next run")
+            else:
+                log.exception("pipeline error")
+                self.park(p, f"loop error: {exc}")
         if self.out_of_time() and p["stage"] in ACTIVE:
             self.note(p, f"run time limit reached at stage {p['stage']}; continues next run")
 
@@ -268,6 +284,11 @@ class Loop:
                               schema=agents.DEVELOPER_SCHEMA, resume=p.get("dev_session"))
         p["dev_session"] = sid
         p["dev_summary"] = out
+        self.save()
+        return self.check_dev_work(p, out)
+
+    def check_dev_work(self, p: dict, out: dict) -> dict | None:
+        """After a developer turn: blocked? committed? guard clean? Returns the summary when ready to push."""
         if out["status"] == "blocked":
             self.park(p, f"developer is blocked: {out.get('blocked_reason') or out['summary']}")
             return None
@@ -291,10 +312,14 @@ class Loop:
 
     def develop(self, p: dict):
         gitops.ensure_worktree(ROOT, p["worktree"], p["branch"])
-        task = (f"Ticket {p['id']}: {p['title']}\n\n{p['description']}\n\n"
-                f"You are in a git worktree on branch {p['branch']}, based on origin/main. Implement the ticket, "
-                "add or update tests, run them, and commit.")
-        out = self.dev_turn(p, task)
+        if p.get("dev_summary", {}).get("status") == "done" and gitops.commits_ahead(p["worktree"]) > 0:
+            self.note(p, "developer's committed work found; continuing to push and PR without a new turn")
+            out = self.check_dev_work(p, p["dev_summary"])
+        else:
+            task = (f"Ticket {p['id']}: {p['title']}\n\n{p['description']}\n\n"
+                    f"You are in a git worktree on branch {p['branch']}, based on origin/main. Implement the "
+                    "ticket, add or update tests, run them, and commit.")
+            out = self.dev_turn(p, task)
         if not out:
             return
         gitops.push(p["worktree"], p["branch"])
@@ -306,8 +331,7 @@ class Loop:
         p["stage"] = "ci"
         self.note(p, f"opened PR #{p['pr']}")
         url = f"https://github.com/{self.repo}/pull/{p['pr']}"
-        self.clerk(f"On issue {p['id']}: add the comment \"Pull request opened: {url}\" and attach the link "
-                   f"{url} titled \"PR #{p['pr']}\".")
+        self.clerk(f"On issue {p['id']}: add the comment \"Pull request opened: {url}\".")
 
     def pr_body(self, p: dict, out: dict) -> str:
         changes = "\n".join(f"- {c}" for c in out.get("changes") or [])
@@ -322,8 +346,14 @@ class Loop:
             p["stage"] = "merge" if p.get("approved") else "review"
             self.note(p, f"CI green on {sha[:8]}")
             return
-        if result in ("none", "timeout"):
-            return self.park(p, "no CI checks reported" if result == "none" else "CI did not finish in time")
+        if result in ("none", "timeout"):  # usually a GitHub Actions outage or backlog: wait, don't park
+            p["ci_missing"] = p.get("ci_missing", 0) + 1
+            what = "no CI checks were reported" if result == "none" else "CI did not finish in time"
+            if p["ci_missing"] >= 3:
+                return self.park(p, f"{what}, {p['ci_missing']} runs in a row; check GitHub Actions")
+            self.note(p, f"{what} (GitHub Actions may be down); retrying next run")
+            return "wait"
+        p["ci_missing"] = 0
         if p["ci_rounds"] >= int(self.L["max_ci_rounds"]):
             return self.park(p, f"CI still failing after {p['ci_rounds']} fix attempts")
         p["ci_rounds"] += 1

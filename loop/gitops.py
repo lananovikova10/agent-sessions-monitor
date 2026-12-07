@@ -16,11 +16,29 @@ class GitError(RuntimeError):
     pass
 
 
-def sh(args: list[str], cwd: str, timeout: int = 300, check: bool = True, input: str | None = None) -> str:
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input)
-    if check and proc.returncode != 0:
-        raise GitError(f"{' '.join(args[:4])} failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:800]}")
-    return proc.stdout.strip()
+# Error text that means "try again later", not "this change is wrong".
+TRANSIENT = ("could not resolve host", "unable to access", "connection reset", "connection refused", "timed out",
+             "temporary failure", "network is unreachable", "tls", "ssl", "http 502", "http 503", "http 504",
+             "502 bad gateway", "503 service", "rate limit", "api error: 5", "overloaded", "upstream request failed")
+
+
+def is_transient(text: str) -> bool:
+    low = str(text).lower()
+    return any(t in low for t in TRANSIENT)
+
+
+def sh(args: list[str], cwd: str, timeout: int = 300, check: bool = True, input: str | None = None,
+       retries: int = 3) -> str:
+    for attempt in range(retries):
+        proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout, input=input)
+        if proc.returncode == 0 or not check:
+            return proc.stdout.strip()
+        err = (proc.stderr or proc.stdout).strip()
+        if attempt < retries - 1 and is_transient(err):
+            time.sleep(20 * 3 ** attempt)  # 20 s, then 60 s
+            continue
+        raise GitError(f"{' '.join(args[:4])} failed ({proc.returncode}): {err[:800]}")
+    return ""
 
 
 def git(cwd: str, *args: str, check: bool = True, timeout: int = 300) -> str:
