@@ -92,7 +92,7 @@ def _first_meta(path: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def discover_claude(window_s: float, exclude_cwd: list[str], include_headless: bool = False) -> list[dict]:
+def discover_claude(window_s: float, exclude_cwd: list[str], include_headless: bool = False, cache=None) -> list[dict]:
     now = time.time()
     registry = []
     for f in glob.glob(os.path.join(CLAUDE_DIR, "sessions", "*.json")):
@@ -124,26 +124,38 @@ def discover_claude(window_s: float, exclude_cwd: list[str], include_headless: b
         meta = desktop.get(sid, {})
         if meta.get("archived"):
             continue
-        cwd, entrypoint = _first_meta(path)
+        # The first lines never change, so the cached answer holds while the file only grows.
+        if cache is not None:
+            cwd, entrypoint = cache.memo("first-meta", path, lambda: [*_first_meta(path)], grows=True)
+        else:
+            cwd, entrypoint = _first_meta(path)
         cwd = meta.get("cwd") or cwd
         if _match_any(cwd, exclude_cwd):
             continue
         if entrypoint == "sdk-cli" and not include_headless:
             continue  # finished `claude -p` / SDK run: nobody waits on it
         seen.add(sid)
-        out.append({"kind": "claude", "id": sid, "name": meta.get("title"),
+        out.append({"kind": "claude", "id": sid, "name": meta.get("title"), "path": path,
                     "app": "Claude desktop" if meta else "Claude Code"})
     return out
 
 
 # --------------------------------------------------------------------------- Codex
 
-def discover_codex(window_s: float, collapse_repeats: bool) -> list[dict]:
+def codex_rollouts(codex_dir: str | None = None) -> list[str]:
+    """Every Codex rollout file, listed once per run instead of one glob per thread."""
+    codex_dir = codex_dir or CODEX_DIR
+    return (glob.glob(os.path.join(codex_dir, "sessions", "*", "*", "*", "rollout-*.jsonl*"))
+            + glob.glob(os.path.join(codex_dir, "archived_sessions", "rollout-*.jsonl*")))
+
+
+def discover_codex(window_s: float, collapse_repeats: bool, cache=None) -> list[dict]:
     now = time.time()
     idx: dict[str, dict] = {}
     p = os.path.join(CODEX_DIR, "session_index.jsonl")
     if not os.path.exists(p):
         return []
+    rollouts = sorted(f for f in codex_rollouts() if os.sep + "archived_sessions" + os.sep not in f)
     with open(p, errors="replace") as fh:
         for line in fh:
             try:
@@ -156,7 +168,7 @@ def discover_codex(window_s: float, collapse_repeats: bool) -> list[dict]:
     recent.sort(key=lambda e: e.get("updated_at", ""), reverse=True)
     out, names = [], set()
     for e in recent:
-        meta = _codex_meta(e["id"])
+        meta = _codex_meta(e["id"], rollouts, cache)
         if meta.get("subagent"):
             continue
         name = e.get("thread_name") or e["id"]
@@ -168,11 +180,21 @@ def discover_codex(window_s: float, collapse_repeats: bool) -> list[dict]:
     return out
 
 
-def _codex_meta(thread_id: str) -> dict:
-    hits = sorted(glob.glob(os.path.join(CODEX_DIR, "sessions", "*", "*", "*", f"rollout-*{thread_id}.jsonl*")))
+def _codex_meta(thread_id: str, rollouts: list[str] | None = None, cache=None) -> dict:
+    if rollouts is None:
+        hits = sorted(glob.glob(os.path.join(CODEX_DIR, "sessions", "*", "*", "*", f"rollout-*{thread_id}.jsonl*")))
+    else:  # sorted listing from codex_rollouts()
+        hits = [f for f in rollouts if os.path.basename(f).startswith("rollout-")
+                and os.path.basename(f).endswith((f"{thread_id}.jsonl", f"{thread_id}.jsonl.zst"))]
     if not hits:
         return {}
     path = hits[-1]
+    if cache is not None:  # the first line never changes
+        return cache.memo("codex-meta", path, lambda: _codex_first_meta(path), grows=True)
+    return _codex_first_meta(path)
+
+
+def _codex_first_meta(path: str) -> dict:
     try:
         if path.endswith(".zst"):
             from compression import zstd
@@ -270,12 +292,68 @@ def _text_of(content) -> str:
     return ""
 
 
-def read_file_session(entry: dict) -> dict:
-    """Facts for Junie / Factory / Gemini / Cursor sessions, in collect.py's shape."""
+def read_file_session(entry: dict, cache=None) -> dict:
+    """Facts for Junie / Factory / Gemini / Cursor sessions, in collect.py's shape.
+
+    With a FactCache, Junie, Factory and Gemini files are parsed again only when they change."""
     kind, path = entry["kind"], entry["path"]
+    mt = _mtime(path)
+    if kind == "cursor":
+        m, mt = _cursor_messages(path, mt)
+    elif cache is not None:
+        m = cache.memo(f"file-{kind}", path, lambda: _file_messages(kind, path))
+    else:
+        m = _file_messages(kind, path)
+    recent = time.time() - mt < 600
+    return {
+        "found": True, "cwd": m["cwd"], "title": m["title"],
+        "first_user": m["first_user"],
+        "last_user": m["last_user"], "last_user_ts": m["last_user_ts"],
+        "last_assistant": m["last_assistant"], "last_assistant_ts": m["last_assistant_ts"],
+        "last_activity_ts": max(m["max_ts"] or 0, mt),
+        "agent_status": "busy" if (recent and m["last_role"] == "user") else "idle",
+        "process": "unknown", "pending": [], "recent_errors": [], "interrupted": False,
+        "pr_links": [], "resume_cmd": None,
+        "content_limited": kind == "cursor",
+    }
+
+
+def _summary(msgs: list[tuple[str, str, float | None]], cwd: str | None, title: str | None) -> dict:
+    users = [m for m in msgs if m[0] == "user"]
+    assistants = [m for m in msgs if m[0] == "assistant"]
+    return {
+        "cwd": cwd, "title": title,
+        "first_user": users[0][1] if users else None,
+        "last_user": users[-1][1] if users else None, "last_user_ts": users[-1][2] if users else None,
+        "last_assistant": assistants[-1][1] if assistants else None,
+        "last_assistant_ts": assistants[-1][2] if assistants else None,
+        "max_ts": max((m[2] for m in msgs if m[2]), default=None),
+        "last_role": msgs[-1][0] if msgs else None,
+    }
+
+
+def _cursor_messages(path: str, mt: float) -> tuple[dict, float]:
+    with open(path) as fh:
+        meta = json.load(fh)
+    mt = _ts(meta.get("updatedAtMs")) or mt
+    msgs: list[tuple[str, str, float | None]] = []
+    hist = os.path.join(os.path.dirname(path), "prompt_history.json")
+    if os.path.exists(hist):
+        try:
+            h = json.load(open(hist))
+            prompts = h if isinstance(h, list) else h.get("prompts") or []
+            if prompts:
+                last = prompts[-1]
+                msgs.append(("user", last if isinstance(last, str) else str(last.get("text") or last), mt))
+        except (json.JSONDecodeError, OSError):
+            pass
+    return _summary(msgs, meta.get("cwd"), None), mt
+
+
+def _file_messages(kind: str, path: str) -> dict:
+    """First and last prompts and the last reply of a Junie, Factory or Gemini session file."""
     msgs: list[tuple[str, str, float | None]] = []  # (role, text, ts)
     cwd = title = None
-    mt = _mtime(path)
     if kind == "junie":
         with open(path, errors="replace") as fh:
             body = fh.read()
@@ -305,43 +383,15 @@ def read_file_session(entry: dict) -> dict:
         root = os.path.join(os.path.dirname(os.path.dirname(path)), ".project_root")
         if os.path.exists(root):
             cwd = open(root).read().strip()
-    elif kind == "cursor":
-        with open(path) as fh:
-            meta = json.load(fh)
-        cwd = meta.get("cwd")
-        mt = _ts(meta.get("updatedAtMs")) or mt
-        hist = os.path.join(os.path.dirname(path), "prompt_history.json")
-        if os.path.exists(hist):
-            try:
-                h = json.load(open(hist))
-                prompts = h if isinstance(h, list) else h.get("prompts") or []
-                if prompts:
-                    last = prompts[-1]
-                    msgs.append(("user", last if isinstance(last, str) else str(last.get("text") or last), mt))
-            except (json.JSONDecodeError, OSError):
-                pass
-    users = [m for m in msgs if m[0] == "user"]
-    assistants = [m for m in msgs if m[0] == "assistant"]
-    last_role = msgs[-1][0] if msgs else None
-    recent = time.time() - mt < 600
-    return {
-        "found": True, "cwd": cwd, "title": title,
-        "first_user": users[0][1] if users else None,
-        "last_user": users[-1][1] if users else None, "last_user_ts": users[-1][2] if users else None,
-        "last_assistant": assistants[-1][1] if assistants else None,
-        "last_assistant_ts": assistants[-1][2] if assistants else None,
-        "last_activity_ts": max([m[2] for m in msgs if m[2]] + [mt]),
-        "agent_status": "busy" if (recent and last_role == "user") else "idle",
-        "process": "unknown", "pending": [], "recent_errors": [], "interrupted": False,
-        "pr_links": [], "resume_cmd": None,
-        "content_limited": kind == "cursor",
-    }
+    return _summary(msgs, cwd, title)
 
 
 # --------------------------------------------------------------------------- entry point
 
-def discover(cfg: dict) -> tuple[list[dict], list[str]]:
-    """Build the watch list: discovered sessions + pinned ones, minus exclusions. Returns (entries, notices)."""
+def discover(cfg: dict, cache=None) -> tuple[list[dict], list[str]]:
+    """Build the watch list: discovered sessions + pinned ones, minus exclusions. Returns (entries, notices).
+
+    With a factcache.FactCache, facts read from the first lines of session files are reused."""
     d = cfg.get("discover", {})
     pins = cfg.get("session", [])
     excluded_ids = {x.get("id") for x in cfg.get("exclude", []) if x.get("id")}
@@ -353,9 +403,9 @@ def discover(cfg: dict) -> tuple[list[dict], list[str]]:
         sources = d.get("sources", list(ALL_SOURCES))
         exclude_cwd = d.get("exclude_cwd", DEFAULT_EXCLUDE_CWD)
         if "claude" in sources:
-            entries += discover_claude(window, exclude_cwd, d.get("include_headless", False))
+            entries += discover_claude(window, exclude_cwd, d.get("include_headless", False), cache)
         if "codex" in sources:
-            entries += discover_codex(window, d.get("collapse_repeats", True))
+            entries += discover_codex(window, d.get("collapse_repeats", True), cache)
         if "air" in sources:
             air, note = discover_air(window)
             entries += air

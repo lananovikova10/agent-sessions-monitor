@@ -1,14 +1,18 @@
 """SwiftBar plugin output for Agent Flight Control Center.
 
-Run by the SwiftBar wrapper in menubar/ every minute. Re-reads session states live (no AI, read-only,
-under a second) and pairs them with the advice cached by the last hourly sweep.
+Run by the SwiftBar wrapper in menubar/ every minute. Re-reads session states live (no AI, read-only; files
+that didn't change are not read again, see factcache.py), pairs them with the cached advice, and re-renders
+the dashboard page with the same states. When a session has needed you for a couple of minutes and its advice
+is older than its latest activity, it starts a background job that asks for advice for just that session.
 
-  menubar.py               print the SwiftBar menu
-  menubar.py --copy KEY    copy that session's resume command to the clipboard
-  menubar.py --sweep       start a full sweep with advice in the background
+  menubar.py                 print the SwiftBar menu (and update the dashboard page)
+  menubar.py --copy KEY      copy that session's resume command to the clipboard
+  menubar.py --sweep         start a full sweep with advice in the background
+  menubar.py --advise KEY..  ask for advice for these sessions now (started by the menu, in the background)
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -18,14 +22,21 @@ import time
 import tomllib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import advise as advise_mod  # noqa: E402
 import collect  # noqa: E402
+import factcache  # noqa: E402
 import render  # noqa: E402
+import run as run_mod  # noqa: E402
 import sources  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_DIR = os.path.join(ROOT, "state")
 DASHBOARD = os.path.join(ROOT, "dashboard", "index.html")
 PY = sys.executable
+ADVISE_LOCK = os.path.join(STATE_DIR, "advise.lock")
+ASKED = os.path.join(STATE_DIR, "advice-asked.json")  # key -> fingerprint advice was last asked for
+ADVICE_DELAY_S = 120  # a session must have needed you this long without new activity before advice is asked
+ADVICE_BATCH = 5
 
 SYMBOL = {
     "blocked": "hand.raised.fill", "question": "questionmark.bubble.fill", "ready": "checkmark.seal.fill",
@@ -62,15 +73,24 @@ def ago(ts: float | None, now: float) -> str:
     return f"{round(m / 1440)} days ago"
 
 
+def _config() -> dict:
+    with open(os.path.join(ROOT, "sessions.toml"), "rb") as fh:
+        return tomllib.load(fh)
+
+
 def snapshot() -> tuple[list[dict], dict, dict]:
     """Live sessions (Air taken from the last sweep, since it needs the network) + cached advice + last sweep."""
-    with open(os.path.join(ROOT, "sessions.toml"), "rb") as fh:
-        cfg = tomllib.load(fh)
+    cfg = _config()
     latest = _load(os.path.join(STATE_DIR, "latest.json"), {})
     d = dict(cfg.get("discover", {}))
     d["sources"] = [x for x in d.get("sources", list(sources.ALL_SOURCES)) if x != "air"]
-    entries, _ = sources.discover(dict(cfg, discover=d))
-    live = collect.collect(entries, d.get("exclude_prompts"))
+    facts = factcache.FactCache(os.path.join(STATE_DIR, "facts.json"))
+    entries, _ = sources.discover(dict(cfg, discover=d), facts)
+    live = collect.collect(entries, d.get("exclude_prompts"), facts)
+    try:
+        facts.save()
+    except OSError:
+        pass  # only a cache: the next tick reads the files again
     live += [s for s in latest.get("sessions", []) if s.get("kind") == "air"]
     seen = _load(os.path.join(STATE_DIR, "seen.json"), {})
     for s in live:
@@ -78,6 +98,85 @@ def snapshot() -> tuple[list[dict], dict, dict]:
         s["is_new"] = first is None or (bool(first) and time.time() - first < 5400)
     advice = _load(os.path.join(STATE_DIR, "advice.json"), {})
     return live, advice, latest
+
+
+def write_page(sessions: list[dict], advice: dict, latest: dict, now: float) -> None:
+    """Re-render the dashboard with the live states, so it matches the menu within a minute."""
+    os.makedirs(os.path.dirname(DASHBOARD), exist_ok=True)
+    render.render(sessions, advice, DASHBOARD, error=latest.get("error"), notices=latest.get("notices"),
+                  checked_at=latest.get("checked_at"), live_at=now,
+                  next_at=render.next_check(now, run_mod.HOURS, run_mod.WEEKDAYS))
+
+
+def due_for_advice(sessions: list[dict], advice: dict, asked: dict, now: float) -> list[str]:
+    """Sessions that need you, whose advice is older than their latest activity, that have been quiet for
+    ADVICE_DELAY_S, and for whose current facts advice wasn't asked yet. At most ADVICE_BATCH."""
+    due = []
+    for s in sessions:
+        a = advice.get(s["key"], {})
+        if s.get("kind") == "air" or s["state"] not in render.RULE_NEEDS_YOU or not s.get("fingerprint"):
+            continue
+        if a.get("fingerprint") == s["fingerprint"] or asked.get(s["key"]) == s["fingerprint"]:
+            continue
+        if now - (s.get("last_activity_ts") or 0) < ADVICE_DELAY_S:
+            continue
+        due.append(s["key"])
+    return due[:ADVICE_BATCH]
+
+
+def _busy(lock_path: str) -> bool:
+    try:
+        with open(lock_path, "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+
+
+def request_advice(sessions: list[dict], advice: dict, now: float) -> list[str]:
+    """From the menu bar plugin's tick only (menubar/afcc.1m.sh exports AFCC_MENUBAR=1; SwiftBar's own
+    variable covers a plugin installed before that): start a background advice job for the sessions due.
+    Direct runs (tests, the bug hunter) never start one. Returns their keys."""
+    from_plugin = os.environ.get("AFCC_MENUBAR") == "1" or bool(os.environ.get("SWIFTBAR_PLUGIN_PATH"))
+    if not from_plugin or not _config().get("monitor", {}).get("live_advice", True):
+        return []
+    asked = _load(ASKED, {})
+    keys = due_for_advice(sessions, advice, asked, now)
+    if not keys or _busy(ADVISE_LOCK):
+        return []
+    fingerprints = {s["key"]: s.get("fingerprint") for s in sessions}
+    run_mod._save_json(ASKED, {k: v for k, v in asked.items() if k in fingerprints} | {k: fingerprints[k] for k in keys})
+    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    with open(os.path.join(ROOT, "logs", "monitor.log"), "a") as log:
+        subprocess.Popen([PY, "-I", os.path.abspath(__file__), "--advise", *keys], cwd=ROOT, stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    return keys
+
+
+def advise_now(keys: list[str]) -> None:
+    """Advice for a few sessions, merged into the advice cache; then the page is re-rendered."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(ADVISE_LOCK, "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # another job is running
+        started = time.time()
+        sessions, advice, latest = snapshot()
+        todo = [s for s in sessions if s["key"] in keys]
+        if not todo:
+            return
+        settings = _config().get("monitor", {})
+        fresh, error = advise_mod.advise(todo, advice, model=settings.get("model", "sonnet"),
+                                         timeout=int(settings.get("advice_timeout_s", 300)))
+        good = {k: v for k, v in fresh.items() if not v.get("stale")}
+        if good:
+            advise_mod.save_cache(os.path.join(STATE_DIR, "advice.json"), good)
+        # The advice call can take minutes; render states read now, not those from before it.
+        sessions, advice, latest = snapshot()
+        write_page(sessions, advice, latest, time.time())
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} advice for {len(good)} of {len(todo)} sessions that need you "
+              f"in {time.time() - started:.0f}s" + (f"; advice error: {error}" if error else ""))
 
 
 def line(text: str, **params) -> str:
@@ -102,6 +201,16 @@ def menu() -> str:
     except Exception as exc:  # never leave the menu bar blank
         return "\n".join([line("✈ !", color="#d84a43"), "---", line(f"Monitor error: {exc}"),
                           line("Open dashboard", href=f"file://{DASHBOARD}")])
+    problems = []
+    try:
+        write_page(sessions, advice, latest, now)
+    except Exception as exc:  # the menu still shows
+        problems.append(f"The dashboard couldn't be updated: {exc}")
+    try:
+        asking = request_advice(sessions, advice, now)
+    except Exception as exc:
+        asking = []
+        problems.append(f"Advice couldn't be requested: {exc}")
     waiting = [s for s in sessions if render.needs_you(s, advice.get(s["key"], {}))]
     urgent = [s for s in waiting if advice.get(s["key"], {}).get("urgency") == "now" or s["state"] in ("blocked", "question")]
 
@@ -109,8 +218,10 @@ def menu() -> str:
                 tooltip=f"{len(waiting)} sessions waiting on you"), "---"]
     out.append(line(f"Agent Flight Control Center · {len(waiting)} of {len(sessions)} waiting on you", size=13))
     sweep = latest.get("checked_at")
-    out.append(line(f"Status live · advice from sweep {time.strftime('%a %H:%M', time.localtime(sweep)) if sweep else 'never'}",
-                    color="gray", size=11))
+    out.append(line(f"Status live · advice from sweep {time.strftime('%a %H:%M', time.localtime(sweep)) if sweep else 'never'}"
+                    + (f" · asking for advice on {len(asking)} now" if asking else ""), color="gray", size=11))
+    for p in problems:
+        out.append(line(p, color="#d84a43", size=11, length=80))
     for n in latest.get("notices") or []:
         out.append(line(f"NOTAM: {n}", color="#cfa628", size=11, length=80))
     out.append("---")
@@ -138,7 +249,8 @@ def menu() -> str:
                 for st in steps[1:]:
                     out += wrapped("Then: ", st, color="gray", size=12)
             if a and not fresh:
-                out.append(line("--Advice is from before the latest activity; the next sweep refreshes it.", color="gray", size=11))
+                out.append(line("--Advice is from before the latest activity; it refreshes a few minutes after the "
+                                "session needs you, or at the next sweep.", color="gray", size=11))
             stamp = time.strftime("%a %d %b %H:%M", time.localtime(s["last_activity_ts"])) if s.get("last_activity_ts") else "—"
             out.append(line(f"--Last activity: {ago(s.get('last_activity_ts'), now)} ({stamp})", size=12))
             project = os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
@@ -176,5 +288,7 @@ if __name__ == "__main__":
         copy(sys.argv[2])
     elif len(sys.argv) > 1 and sys.argv[1] == "--sweep":
         sweep()
+    elif len(sys.argv) > 2 and sys.argv[1] == "--advise":
+        advise_now(sys.argv[2:])
     else:
         print(menu())

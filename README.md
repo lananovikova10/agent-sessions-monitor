@@ -8,15 +8,16 @@ Read-only: it never types into or changes a session.
 
 ## Use
 
-- **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every 5 minutes, and the tab title shows how many sessions need you.
-- **Which sessions:** automatic. Every sweep discovers running sessions plus anything active in the last 3 days, from every source.
-  - New sessions join on the next sweep and are tagged **New** for about an hour.
+- **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every minute, and the tab title shows how many sessions need you.
+  - While the menu bar plugin (below) runs, the page is re-rendered every minute with the same live states as the menu, so the two agree within a minute, evenings and weekends included. Without it, the page changes only on sweeps.
+- **Which sessions:** automatic. Every sweep, and every menu bar refresh, discovers running sessions plus anything active in the last 3 days, from every source.
+  - New sessions join within a minute (or on the next sweep without the menu bar) and are tagged **New** for about an hour.
   - In `sessions.toml` you can change the window or the sources, pin a session with `[[session]]`, or drop one with `[[exclude]]`.
   - Skipped by default: Yab browser helper agents, finished `claude -p` runs, Codex subagent threads, older runs of recurring automations, and Junie's commit-message helper calls.
 - **Run a check now:** `./run.sh`. Use `--no-ai` for states only, or `--force` to regenerate all advice.
 - **Schedule:** launchd runs a check hourly 09:00–20:00, Monday–Friday. If the Mac was asleep, one catch-up check runs on wake.
   - `./install.sh` installs or reinstalls the job; `./install.sh --uninstall` removes it.
-- **Logs:** `logs/monitor.log` and `logs/monitor.err.log`.
+- **Logs:** `logs/monitor.log` (sweeps and the menu bar's advice jobs) and `logs/monitor.err.log`.
 
 ## How a check works
 
@@ -26,8 +27,10 @@ Read-only: it never types into or changes a session.
    - Air cloud: `aircli --json cloud list --all --status`. Needs a valid `aircli login`.
    - Junie `~/.junie/sessions/*/transcript.md`, Factory `~/.factory/sessions/*/*.jsonl`, Gemini `~/.gemini/tmp/*/chats/*.json`, Cursor `~/.cursor/chats/*/*/meta.json` (prompts only).
 2. Rules assign each session a state: blocked, question, ready, stalled, your turn, working, dormant, ended, or unreadable.
+   - Parsed facts are cached per file in `state/facts.json` by size and modification time. A transcript that only grew is read from where the last read stopped, so a refresh reads only new lines. The cache resets when the monitor's code changes.
 3. `monitor/advise.py` sends sessions whose facts changed to `claude -p` (no tools, Sonnet) for advice. Unchanged sessions reuse cached advice from `state/advice.json`.
 4. `monitor/render.py` writes `dashboard/index.html`. The latest raw snapshot is in `state/latest.json`.
+   - Advice written for older facts is marked "advice is from before the latest activity": the strip then leads with the live state and its priority comes from the state rules.
 
 Optional settings in `sessions.toml`:
 
@@ -35,6 +38,7 @@ Optional settings in `sessions.toml`:
 [monitor]
 model = "sonnet"          # model for advice
 advice_timeout_s = 300
+live_advice = true        # false: advice only from sweeps, never from the menu bar
 ```
 
 ## Limits
@@ -62,7 +66,8 @@ An airplane icon in the menu bar shows how many sessions are waiting on you. It 
 
 - **The menu:** sessions grouped by status. Each has a submenu with what's needed from you, the next steps, its last activity, its app and project, PR links, and "Copy resume command".
 - **Bottom of the menu:** open the dashboard, run a full sweep with advice now, or refresh.
-- **Freshness:** states refresh every minute and when you open the menu. They're read live and use no AI. Advice comes from the last hourly sweep. If a session changed after that sweep, the menu says its advice is older than its latest activity.
+- **Freshness:** states refresh every minute and when you open the menu. They're read live and use no AI. Each refresh also re-renders the dashboard with the same states. If a session changed after its advice was written, the menu and the page say the advice is older than its latest activity.
+- **Advice between sweeps:** when a session needs you (blocked, asking, ready, stalled, your turn), its advice is older than its facts, and it has been quiet for 2 minutes, the menu bar starts a background `claude -p` job for that session (at most 5 at once, one job at a time, once per change). The result is merged into `state/advice.json` and the page is re-rendered. Only the plugin's refresh starts these jobs (`afcc.1m.sh` sets `AFCC_MENUBAR=1`; a plugin installed before this needs `./install-menubar.sh` again). Running `menubar.py` directly never does. Turn them off with `live_advice = false`. Advice merged into `state/advice.json` never replaces an entry generated later, so a sweep can't undo a fresher job.
 - **Install:** `./install-menubar.sh` installs SwiftBar with Homebrew if needed and puts `afcc.1m.sh` in SwiftBar's plugin folder. `./install-menubar.sh --uninstall` removes the plugin.
 - **Start at login:** turn on SwiftBar → Preferences → Launch at login.
 

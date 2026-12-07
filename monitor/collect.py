@@ -14,6 +14,7 @@ import shlex
 import time
 from datetime import datetime, timezone
 
+import factcache
 import hooks
 
 HOME = os.path.expanduser("~")
@@ -126,11 +127,13 @@ def _claude_registry() -> list[dict]:
     return out
 
 
-def _claude_transcript_path(cwd: str | None, session_id: str) -> str | None:
+def _claude_transcript_path(cwd: str | None, session_id: str, hint: str | None = None) -> str | None:
     if cwd:
         p = os.path.join(CLAUDE_DIR, "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), f"{session_id}.jsonl")
         if os.path.exists(p):
             return p
+    if hint and os.path.exists(hint):
+        return hint
     hits = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", f"{session_id}.jsonl"))
     return hits[0] if hits else None
 
@@ -159,100 +162,110 @@ def _user_text(content) -> str | None:
     return t
 
 
-def _parse_claude_transcript(path: str) -> dict:
-    last_user = last_assistant = title = None
-    last_user_ts = last_assistant_ts = last_activity_ts = last_reply_ts = None
-    pending: dict[str, dict] = {}
-    pr_links: dict[str, dict] = {}
-    errors: list[str] = []
-    interrupted = False
-    with open(path, errors="replace") as fh:
-        for line in fh:
-            try:
-                d = json.loads(line)
-            except json.JSONDecodeError:
+def _claude_step(st: dict, line: str) -> None:
+    """Apply one transcript line to the parse state (resumable, see factcache.fold)."""
+    try:
+        d = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(d, dict):
+        return
+    if d.get("cwd") and not st.get("cwd"):
+        st["cwd"] = d["cwd"]
+    pending = st.setdefault("pending", {})
+    typ = d.get("type")
+    if typ == "ai-title":
+        st["title"] = d.get("aiTitle") or st.get("title")
+        return
+    if typ == "pr-link":
+        url = d.get("prUrl")
+        if url:
+            st.setdefault("pr_links", {})[url] ={"url": url, "number": d.get("prNumber"), "repo": d.get("prRepository"),
+                          "ts": _parse_ts(d.get("timestamp"))}
+        return
+    if typ not in ("user", "assistant") or d.get("isSidechain"):
+        return
+    ts = _parse_ts(d.get("timestamp"))
+    msg = d.get("message") or {}
+    content = msg.get("content")
+    if ts:
+        st["last_activity_ts"] = max(st.get("last_activity_ts") or 0, ts)
+        # A line holding only tool calls can't answer a prompt; anything else can.
+        if not (typ == "assistant" and isinstance(content, list) and content and all(
+                isinstance(c, dict) and c.get("type") == "tool_use" for c in content)):
+            st["last_reply_ts"] = max(st.get("last_reply_ts") or 0, ts)
+    if typ == "user":
+        if isinstance(content, list):
+            for c in content:
+                if isinstance(c, dict) and c.get("type") == "tool_result":
+                    pending.pop(str(c.get("tool_use_id")), None)
+                    if c.get("is_error"):
+                        errors = st.setdefault("errors", [])
+                        errors.append(_clip(json.dumps(c.get("content"))[:300], 300))
+                        del errors[:-3]
+        if d.get("isMeta"):
+            return
+        t = _user_text(content)
+        if t:
+            st["interrupted"] = False
+            st["last_user"], st["last_user_ts"] = t, ts
+            st["errors"] = []
+        elif isinstance(content, list) and any(
+            isinstance(c, dict) and str(c.get("text", "")).startswith("[Request interrupted") for c in content
+        ):
+            st["interrupted"] = True
+    else:
+        if not isinstance(content, list):
+            return
+        for c in content:
+            if not isinstance(c, dict):
                 continue
-            typ = d.get("type")
-            if typ == "ai-title":
-                title = d.get("aiTitle") or title
-                continue
-            if typ == "pr-link":
-                url = d.get("prUrl")
-                if url:
-                    pr_links[url] = {"url": url, "number": d.get("prNumber"), "repo": d.get("prRepository"),
-                                     "ts": _parse_ts(d.get("timestamp"))}
-                continue
-            if typ not in ("user", "assistant") or d.get("isSidechain"):
-                continue
-            ts = _parse_ts(d.get("timestamp"))
-            msg = d.get("message") or {}
-            content = msg.get("content")
-            if ts:
-                last_activity_ts = max(last_activity_ts or 0, ts)
-                # A line holding only tool calls can't answer a prompt; anything else can.
-                if not (typ == "assistant" and isinstance(content, list) and content and all(
-                        isinstance(c, dict) and c.get("type") == "tool_use" for c in content)):
-                    last_reply_ts = max(last_reply_ts or 0, ts)
-            if typ == "user":
-                if isinstance(content, list):
-                    for c in content:
-                        if isinstance(c, dict) and c.get("type") == "tool_result":
-                            pending.pop(c.get("tool_use_id"), None)
-                            if c.get("is_error"):
-                                errors.append(_clip(json.dumps(c.get("content"))[:300], 300))
-                if d.get("isMeta"):
-                    continue
-                t = _user_text(content)
-                if t:
-                    interrupted = False
-                    last_user, last_user_ts = t, ts
-                    errors = []
-                elif isinstance(content, list) and any(
-                    isinstance(c, dict) and str(c.get("text", "")).startswith("[Request interrupted") for c in content
-                ):
-                    interrupted = True
-            else:
-                if not isinstance(content, list):
-                    continue
-                for c in content:
-                    if not isinstance(c, dict):
-                        continue
-                    if c.get("type") == "text" and c.get("text", "").strip():
-                        last_assistant, last_assistant_ts = c["text"], ts
-                    elif c.get("type") == "tool_use":
-                        inp = c.get("input") or {}
-                        pending[c.get("id")] = {
-                            "tool": c.get("name"),
-                            "since": ts,
-                            "summary": _clip(
-                                inp.get("description") or inp.get("command") or inp.get("question")
-                                or (inp.get("questions") or [{}])[0].get("question") if isinstance(inp, dict) else "",
-                                300,
-                            ),
-                        }
+            if c.get("type") == "text" and c.get("text", "").strip():
+                st["last_assistant"], st["last_assistant_ts"] = c["text"], ts
+            elif c.get("type") == "tool_use":
+                inp = c.get("input") or {}
+                pending[str(c.get("id"))] = {
+                    "tool": c.get("name"),
+                    "since": ts,
+                    "summary": _clip(
+                        inp.get("description") or inp.get("command") or inp.get("question")
+                        or (inp.get("questions") or [{}])[0].get("question") if isinstance(inp, dict) else "",
+                        300,
+                    ),
+                }
+
+
+def _parse_claude_transcript(path: str, cache=None) -> dict:
+    """Facts from a Claude Code transcript. With a FactCache, only the lines appended since last time are read."""
+    st = factcache.fold(path, "claude", _claude_step, cache)
     return {
-        "title": title,
-        "last_user": last_user, "last_user_ts": last_user_ts,
-        "last_assistant": last_assistant, "last_assistant_ts": last_assistant_ts,
-        "last_activity_ts": last_activity_ts,
-        "last_reply_ts": last_reply_ts,
-        "pending": list(pending.values()),
-        "pr_links": list(pr_links.values())[-3:],
-        "recent_errors": errors[-3:],
-        "interrupted": interrupted,
+        "title": st.get("title"),
+        "last_user": st.get("last_user"), "last_user_ts": st.get("last_user_ts"),
+        "last_assistant": st.get("last_assistant"), "last_assistant_ts": st.get("last_assistant_ts"),
+        "last_activity_ts": st.get("last_activity_ts"),
+        "last_reply_ts": st.get("last_reply_ts"),
+        "pending": [dict(p) for p in (st.get("pending") or {}).values()],
+        "pr_links": [dict(p) for p in (st.get("pr_links") or {}).values()][-3:],
+        "recent_errors": list(st.get("errors") or [])[-3:],
+        "interrupted": bool(st.get("interrupted")),
+        "transcript_cwd": st.get("cwd"),
     }
 
 
-def collect_claude(entry: dict, registry: list[dict]) -> dict:
+def collect_claude(entry: dict, registry: list[dict], cache=None) -> dict:
     sid, name = entry.get("id"), entry.get("name")
     meta = next((r for r in registry if sid and r.get("sessionId") == sid), None)
     if meta is None and name:
         meta = next((r for r in registry if r.get("name") == name), None)
     session_id = (meta or {}).get("sessionId") or sid
     cwd = (meta or {}).get("cwd")
-    path = _claude_transcript_path(cwd, session_id) if session_id else None
-    facts = _parse_claude_transcript(path) if path else {}
-    cwd = cwd or _cwd_from_transcript(path)
+    path = None
+    if session_id:
+        hint = entry.get("path") if session_id == sid else None  # found by discovery; saves a glob
+        path = _claude_transcript_path(cwd, session_id, hint)
+    facts = _parse_claude_transcript(path, cache) if path else {}
+    transcript_cwd = facts.pop("transcript_cwd", None)
+    cwd = cwd or transcript_cwd
     alive = bool(meta) and _pid_alive(meta.get("pid"))
     return {
         "kind": "claude",
@@ -269,19 +282,6 @@ def collect_claude(entry: dict, registry: list[dict]) -> dict:
         "hook_events": hooks.read_events(session_id) if alive else {},
         **facts,
     }
-
-
-def _cwd_from_transcript(path: str | None) -> str | None:
-    if not path:
-        return None
-    with open(path, errors="replace") as fh:
-        for line in fh:
-            if '"cwd"' in line:
-                try:
-                    return json.loads(line).get("cwd")
-                except json.JSONDecodeError:
-                    continue
-    return None
 
 
 # --------------------------------------------------------------------------- Codex
@@ -302,7 +302,13 @@ def _codex_index() -> dict[str, dict]:
     return idx
 
 
-def _codex_rollout(thread_id: str) -> str | None:
+def _codex_rollout(thread_id: str, rollouts: list[str] | None = None) -> str | None:
+    """Latest rollout file of a thread. `rollouts` is a listing from sources.codex_rollouts(), to save globs."""
+    if rollouts is not None:
+        hits = [p for p in rollouts if os.path.basename(p).startswith("rollout-")
+                and os.path.basename(p).endswith((f"{thread_id}.jsonl", f"{thread_id}.jsonl.zst"))]
+        active = sorted(p for p in hits if os.sep + "archived_sessions" + os.sep not in p)
+        return (active or sorted(hits) or [None])[-1]
     pats = [
         os.path.join(CODEX_DIR, "sessions", "*", "*", "*", f"rollout-*{thread_id}.jsonl*"),
         os.path.join(CODEX_DIR, "archived_sessions", f"rollout-*{thread_id}.jsonl*"),
@@ -314,73 +320,66 @@ def _codex_rollout(thread_id: str) -> str | None:
     return None
 
 
-def _read_lines(path: str):
-    if path.endswith(".zst"):
-        from compression import zstd  # stdlib in Python 3.14+
-        with zstd.open(path, "rt", errors="replace") as fh:
-            yield from fh
-    else:
-        with open(path, errors="replace") as fh:
-            yield from fh
+def _codex_step(st: dict, line: str) -> None:
+    """Apply one rollout line to the parse state (resumable, see factcache.fold)."""
+    try:
+        d = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(d, dict):
+        return
+    pending = st.setdefault("pending", {})
+    ts = _parse_ts(d.get("timestamp"))
+    if ts:
+        st["last_activity_ts"] = max(st.get("last_activity_ts") or 0, ts)
+    typ, p = d.get("type"), d.get("payload") or {}
+    if typ == "session_meta":
+        st["cwd"] = p.get("cwd") or st.get("cwd")
+    elif typ == "event_msg":
+        et = p.get("type")
+        if et == "task_started":
+            st["turn_open"], st["turn_started_ts"], st["aborted"] = True, ts, False
+            pending.clear()
+        elif et == "task_complete":
+            st["turn_open"] = False
+            if p.get("last_agent_message"):
+                st["last_assistant"], st["last_assistant_ts"] = p["last_agent_message"], ts
+        elif et == "turn_aborted":
+            st["turn_open"], st["aborted"] = False, True
+        elif et and ("approval" in et or "request_user_input" in et):
+            pending[f"evt-{ts}"] = {"tool": et, "since": ts, "summary": _clip(json.dumps(p)[:300], 300)}
+    elif typ == "response_item":
+        pt = p.get("type")
+        if pt == "message":
+            texts = [c.get("text", "") for c in p.get("content") or [] if isinstance(c, dict)]
+            text = "\n".join(t for t in texts if t).strip()
+            if not text:
+                return
+            if p.get("role") == "user" and not text.startswith("<"):
+                st["last_user"], st["last_user_ts"] = text, ts
+            elif p.get("role") == "assistant":
+                st["last_assistant"], st["last_assistant_ts"] = text, ts
+        elif pt in ("function_call", "custom_tool_call", "local_shell_call"):
+            pending[str(p.get("call_id") or p.get("id") or ts)] = {
+                "tool": p.get("name") or pt, "since": ts, "summary": _clip(str(p.get("arguments") or p.get("input") or ""), 300),
+            }
+        elif pt in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+            pending.pop(str(p.get("call_id")), None)
 
 
-def _parse_codex_rollout(path: str) -> dict:
-    last_user = last_assistant = cwd = None
-    last_user_ts = last_assistant_ts = last_activity_ts = None
-    turn_open = False
-    turn_started_ts = None
-    aborted = False
-    pending_calls: dict[str, dict] = {}
-    for line in _read_lines(path):
-        try:
-            d = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        ts = _parse_ts(d.get("timestamp"))
-        if ts:
-            last_activity_ts = max(last_activity_ts or 0, ts)
-        typ, p = d.get("type"), d.get("payload") or {}
-        if typ == "session_meta":
-            cwd = p.get("cwd") or cwd
-        elif typ == "event_msg":
-            et = p.get("type")
-            if et == "task_started":
-                turn_open, turn_started_ts, aborted = True, ts, False
-                pending_calls.clear()
-            elif et == "task_complete":
-                turn_open = False
-                if p.get("last_agent_message"):
-                    last_assistant, last_assistant_ts = p["last_agent_message"], ts
-            elif et == "turn_aborted":
-                turn_open, aborted = False, True
-            elif et and ("approval" in et or "request_user_input" in et):
-                pending_calls[f"evt-{ts}"] = {"tool": et, "since": ts, "summary": _clip(json.dumps(p)[:300], 300)}
-        elif typ == "response_item":
-            pt = p.get("type")
-            if pt == "message":
-                texts = [c.get("text", "") for c in p.get("content") or [] if isinstance(c, dict)]
-                text = "\n".join(t for t in texts if t).strip()
-                if not text:
-                    continue
-                if p.get("role") == "user" and not text.startswith("<"):
-                    last_user, last_user_ts = text, ts
-                elif p.get("role") == "assistant":
-                    last_assistant, last_assistant_ts = text, ts
-            elif pt in ("function_call", "custom_tool_call", "local_shell_call"):
-                pending_calls[p.get("call_id") or p.get("id") or str(ts)] = {
-                    "tool": p.get("name") or pt, "since": ts, "summary": _clip(str(p.get("arguments") or p.get("input") or ""), 300),
-                }
-            elif pt in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
-                pending_calls.pop(p.get("call_id"), None)
+def _parse_codex_rollout(path: str, cache=None) -> dict:
+    """Facts from a Codex rollout. With a FactCache, only the lines appended since last time are read."""
+    st = factcache.fold(path, "codex", _codex_step, cache)
+    turn_open = bool(st.get("turn_open"))
     return {
-        "cwd": cwd,
-        "last_user": last_user, "last_user_ts": last_user_ts,
-        "last_assistant": last_assistant, "last_assistant_ts": last_assistant_ts,
-        "last_activity_ts": last_activity_ts,
-        "turn_open": turn_open, "turn_started_ts": turn_started_ts,
-        "interrupted": aborted,
-        "pending": list(pending_calls.values()) if turn_open else [],
-        "pr_links": _pr_links(last_assistant),
+        "cwd": st.get("cwd"),
+        "last_user": st.get("last_user"), "last_user_ts": st.get("last_user_ts"),
+        "last_assistant": st.get("last_assistant"), "last_assistant_ts": st.get("last_assistant_ts"),
+        "last_activity_ts": st.get("last_activity_ts"),
+        "turn_open": turn_open, "turn_started_ts": st.get("turn_started_ts"),
+        "interrupted": bool(st.get("aborted")),
+        "pending": [dict(p) for p in (st.get("pending") or {}).values()] if turn_open else [],
+        "pr_links": _pr_links(st.get("last_assistant")),
         "recent_errors": [],
     }
 
@@ -392,15 +391,15 @@ def _pr_links(text: str | None) -> list[dict]:
     return [{"url": u, "number": int(u.rsplit("/", 1)[1]), "repo": u.split("/")[3] + "/" + u.split("/")[4]} for u in dict.fromkeys(urls)]
 
 
-def collect_codex(entry: dict, index: dict[str, dict]) -> dict:
+def collect_codex(entry: dict, index: dict[str, dict], cache=None, rollouts: list[str] | None = None) -> dict:
     tid, name = entry.get("id"), entry.get("name")
     meta = index.get(tid) if tid else None
     if meta is None and name:
         matches = [e for e in index.values() if e.get("thread_name") == name]
         meta = max(matches, key=lambda e: e.get("updated_at", "")) if matches else None
     thread_id = (meta or {}).get("id") or tid
-    path = _codex_rollout(thread_id) if thread_id else None
-    facts = _parse_codex_rollout(path) if path else {}
+    path = _codex_rollout(thread_id, rollouts) if thread_id else None
+    facts = _parse_codex_rollout(path, cache) if path else {}
     return {
         "kind": "codex",
         "key": f"codex:{tid or name}",
@@ -495,26 +494,28 @@ def _display_name(s: dict, e: dict) -> str:
     return f"{project}-{str(s.get('session_id') or e.get('id') or '')[:4]}"
 
 
-def collect(entries: list[dict], exclude_prompts: list[str] | None = None) -> list[dict]:
+def collect(entries: list[dict], exclude_prompts: list[str] | None = None, cache=None) -> list[dict]:
+    """Facts and state per entry. Pass a factcache.FactCache to skip re-reading unchanged files (then save it)."""
     import fnmatch
     import sources
     now = _now()
     registry = _claude_registry()
     index = _codex_index()
+    rollouts = sources.codex_rollouts(CODEX_DIR) if any((e.get("kind") or "").lower() == "codex" for e in entries) else []
     exclude_prompts = sources.DEFAULT_EXCLUDE_PROMPTS if exclude_prompts is None else exclude_prompts
     out = []
     for e in entries:
         kind = (e.get("kind") or "claude").lower()
         try:
             if kind == "codex":
-                s = collect_codex(e, index)
+                s = collect_codex(e, index, cache, rollouts)
             elif kind == "claude":
-                s = collect_claude(e, registry)
+                s = collect_claude(e, registry, cache)
             elif kind == "air":
                 s = {"kind": "air", "key": f"air:{e['id']}", "name": e.get("name"), "session_id": e["id"], **e["facts"]}
             elif e.get("path"):
                 s = {"kind": kind, "key": f"{kind}:{e['id']}", "name": None, "session_id": e["id"],
-                     **sources.read_file_session(e)}
+                     **sources.read_file_session(e, cache)}
                 first = (s.pop("first_user", None) or "").strip()
                 if first and any(fnmatch.fnmatch(first, p) for p in exclude_prompts):
                     continue  # IDE helper call (e.g. commit-message generation), not a working session
