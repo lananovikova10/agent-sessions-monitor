@@ -1,0 +1,121 @@
+import json
+import os
+import tempfile
+import unittest
+
+import helpers  # noqa: F401
+import agents
+import bughunt
+import guard
+import orchestrator
+
+CFG = {"status": {"todo": "Todo", "backlog": "Backlog"}, "loop": {"skip_labels": ["needs-decision", "needs-human"]}}
+
+
+class OrderCandidates(unittest.TestCase):
+    def test_todo_first_then_priority_then_oldest(self):
+        cands = [
+            {"id": "A", "status": "Backlog", "priority": 3, "labels": [], "created_at": "2026-01-01"},
+            {"id": "B", "status": "Backlog", "priority": 2, "labels": [], "created_at": "2026-01-03"},
+            {"id": "C", "status": "Todo", "priority": 4, "labels": [], "created_at": "2026-01-05"},
+            {"id": "D", "status": "Backlog", "priority": 0, "labels": [], "created_at": "2025-01-01"},
+            {"id": "E", "status": "Backlog", "priority": 2, "labels": [], "created_at": "2026-01-02"},
+            {"id": "F", "status": "In Progress", "priority": 1, "labels": []},
+            {"id": "G", "status": "Backlog", "priority": 1, "labels": ["needs-decision"]},
+            {"id": "H", "status": "Backlog", "priority": 1, "labels": []},
+        ]
+        got = [c["id"] for c in orchestrator.order_candidates(cands, CFG, exclude={"H"})]
+        self.assertEqual(got, ["C", "E", "B", "A", "D"])
+
+    def test_blocked_until_blocker_is_done(self):
+        cfg = {**CFG, "status": {**CFG["status"], "done": "Done", "canceled": "Canceled"}}
+        cands = [{"id": "X", "status": "Backlog", "priority": 2, "labels": [], "blocked_by": ["Y"]},
+                 {"id": "Y", "status": "Backlog", "priority": 3, "labels": []}]
+        self.assertEqual([c["id"] for c in orchestrator.order_candidates(cands, cfg, set())], ["Y"])
+        cands[1]["status"] = "Done"
+        self.assertEqual([c["id"] for c in orchestrator.order_candidates(cands, cfg, set())], ["X"])
+
+
+class Review(unittest.TestCase):
+    def test_blocking(self):
+        self.assertTrue(orchestrator.blocking({"verdict": "request_changes", "comments": []}))
+        self.assertTrue(orchestrator.blocking({"verdict": "approve", "comments": [{"severity": "must"}]}))
+        self.assertFalse(orchestrator.blocking({"verdict": "approve", "comments": [{"severity": "nit"}]}))
+
+    def test_feedback_lists_comments(self):
+        text = orchestrator.review_feedback({"summary": "S", "comments": [
+            {"severity": "must", "path": "a.py", "line": 3, "body": "fix"}]})
+        self.assertIn("[must] a.py:3: fix", text)
+
+
+class Hunt(unittest.TestCase):
+    HUNT = {"summary": "Tested.", "scenarios": [{"name": "load", "result": "pass"},
+                                                {"name": "copy", "result": "fail", "note": "no feedback"}],
+            "regressions": [{"title": "Copy broken", "severity": "high", "steps": "s", "expected": "e",
+                             "actual": "a"}, {"title": "Pixel", "severity": "low", "steps": "s", "expected": "e",
+                                              "actual": "a"}], "reported": []}
+
+    def test_feedback(self):
+        text = orchestrator.hunt_feedback(self.HUNT)
+        self.assertIn("1/2 scenarios passed", text)
+        self.assertIn("[high] regression: Copy broken", text)
+        self.assertIn("did not run", orchestrator.hunt_feedback(None))
+
+    def test_only_high_and_medium_block(self):
+        self.assertEqual([r["title"] for r in orchestrator.blocking_regressions(self.HUNT)], ["Copy broken"])
+
+    def test_public_line_has_counts_only(self):
+        line = orchestrator.hunt_public_line(self.HUNT)
+        self.assertIn("1/2 scenarios passed, 2 regressions", line)
+        self.assertNotIn("Copy broken", line)
+        self.assertEqual(orchestrator.hunt_public_line(None), "")
+
+    def test_touches_ui(self):
+        self.assertTrue(bughunt.touches_ui(["monitor/render.py"]))
+        self.assertFalse(bughunt.touches_ui(["tests/test_x.py", "README.md"]))
+
+    def test_resolve_shot_stays_in_run_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "shots"))
+            open(os.path.join(d, "shots", "bug.png"), "wb").close()
+            self.assertEqual(bughunt.resolve_shot(d, "../../etc/bug.png"), os.path.join(d, "shots", "bug.png"))
+            self.assertIsNone(bughunt.resolve_shot(d, "/etc/passwd"))
+            self.assertIsNone(bughunt.resolve_shot(d, None))
+
+    def test_mcp_config_is_local_only_and_isolated(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(bughunt.mcp_config(d, 4321, "@playwright/mcp@0.0.86")) as fh:
+                args = json.load(fh)["mcpServers"][bughunt.BROWSER]["args"]
+        self.assertIn("--headless", args)
+        self.assertIn("--isolated", args)
+        origins = args[args.index("--allowed-origins") + 1]
+        self.assertTrue(origins.startswith("http://127.0.0.1:4321;"))
+
+
+class Guard(unittest.TestCase):
+    def test_protected_paths(self):
+        files = ["loop/orchestrator.py", "monitor/render.py", ".github/workflows/ci.yml", "run-loop.sh"]
+        bad = guard.protected_changes(files, ["loop/", ".github/", "run-loop.sh"])
+        self.assertEqual(bad, ["loop/orchestrator.py", ".github/workflows/ci.yml", "run-loop.sh"])
+
+    def test_find_private_is_case_insensitive(self):
+        self.assertEqual(guard.find_private("see Secret-Project-42 here", ["secret-project-42", "other"]),
+                         ["secret-project-42"])
+
+
+class Schemas(unittest.TestCase):
+    def test_schemas_serialize(self):
+        for name in dir(agents):
+            if name.endswith("_SCHEMA"):
+                self.assertEqual(json.loads(json.dumps(getattr(agents, name)))["type"], "object")
+
+    def test_every_role_has_a_prompt(self):
+        for role in ("coordinator", "clerk", "uploader", "developer", "reviewer", "bughunter", "postrelease"):
+            self.assertTrue(agents.prompt(role).strip(), role)
+
+    def test_developer_cannot_push(self):
+        self.assertFalse([t for t in agents.DEV_TOOLS if "push" in t or "gh " in t])
+
+
+if __name__ == "__main__":
+    unittest.main()

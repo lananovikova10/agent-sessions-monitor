@@ -55,3 +55,37 @@ An airplane icon in the menu bar shows how many sessions are waiting on you. It 
 - **Freshness:** states refresh every minute and when you open the menu. They're read live and use no AI. Advice comes from the last hourly sweep. If a session changed after that sweep, the menu says its advice is older than its latest activity.
 - **Install:** `./install-menubar.sh` installs SwiftBar with Homebrew if needed and puts `afcc.1m.sh` in SwiftBar's plugin folder. `./install-menubar.sh --uninstall` removes the plugin.
 - **Start at login:** turn on SwiftBar → Preferences → Launch at login.
+
+## Improvement loop
+
+An automated loop builds the backlog in Linear (project "Agent Flight Control Center", team LAN) without waiting
+for you. `loop/orchestrator.py` runs every 8 hours from launchd (`./install-loop.sh`; `--uninstall` removes it).
+
+1. **Coordinator** (agent) reads the project's tickets and the service logs, files tickets for new errors, and
+   excludes tickets that are blocked, need a decision (`needs-decision`) or a person (`needs-human`). The loop
+   takes the rest in order: **To do first**, then priority, then oldest, up to 3 at a time.
+2. **Developer** (agent, one per ticket) works in its own worktree (`.worktrees/<id>`) on branch `afcc/<id>`.
+   It edits, tests and commits only; the loop pushes and opens the PR.
+3. **CI** (GitHub Actions: compile + unit tests) must pass. On failure the developer gets the failed logs and
+   fixes them, up to 4 times.
+4. **Bug hunter** (agent) runs the branch build of the dashboard in a headless browser next to the live build,
+   tests the main scenarios plus what the ticket changes, takes screenshots, sends regressions back to the
+   developer and files bugs that already existed in Linear (label `bug-hunter`, screenshots attached). It runs on
+   every PR that touches the dashboard or menu bar code, and again on the live build after each release.
+5. **Reviewer** (agent) reviews the diff and the bug hunter's results; the developer fixes the comments. At most
+   3 review rounds; still not approved -> `needs-human`.
+6. Green and approved -> squash-merge, then **release**: the live checkout fast-forwards to main, changed launch
+   scripts are reinstalled, a smoke test runs, and a GitHub release is tagged. The coordinator checks the smoke
+   test, the logs and the bug hunter's findings, then files tickets or **rolls the release back** (a revert on
+   main) and files fix tickets.
+
+Board: tickets move Backlog/Todo -> In Progress -> In Review -> Done. To retry a ticket marked `needs-human`,
+remove the label and move it to Todo.
+
+- Run now: `./run-loop.sh` (`--dry-run` shows the plan and changes nothing; `--only LAN-5` for one ticket).
+- Settings (limits, models, budgets, timeouts, status names): `loop/loop.toml`.
+- Log: `logs/loop.log`. State: `state/loop-state.json`. Bug-hunter runs and screenshots: `state/bughunt/`.
+- Guard rails: agents never push or merge; developers can't change `loop/`, `.github/` or the loop scripts;
+  every change is checked for real session names and local paths before it goes to this public repo; the bug
+  hunter's browser can only reach the local test server; each agent call has a spending cap.
+- Merges wait while this checkout has local edits or isn't on `main`, because releases deploy from it.

@@ -1,0 +1,118 @@
+import json
+import os
+import tempfile
+import time
+import unittest
+
+import helpers  # noqa: F401
+import collect
+
+NOW = 1_800_000_000.0
+
+
+def session(**kw):
+    s = {"kind": "claude", "found": True, "process": "running", "agent_status": "idle", "pending": [],
+         "last_activity_ts": NOW - 60, "last_assistant": "Done.", "last_user_ts": NOW - 120, "pr_links": []}
+    s.update(kw)
+    return s
+
+
+class EndsWithQuestion(unittest.TestCase):
+    def test_question_mark_at_end(self):
+        self.assertTrue(collect._ends_with_question("I changed the parser. Should I also update the docs?"))
+
+    def test_question_phrase_without_mark(self):
+        self.assertTrue(collect._ends_with_question("Tests pass. Let me know if you want a PR."))
+
+    def test_question_mark_inside_code_or_url_is_ignored(self):
+        self.assertFalse(collect._ends_with_question("Fixed `foo?` and https://example.com/a?b=1"))
+        self.assertFalse(collect._ends_with_question("Done.\n```\nx = y ? 1 : 2\n```"))
+
+    def test_statement(self):
+        self.assertFalse(collect._ends_with_question("All tests pass and the change is committed."))
+
+
+class Classify(unittest.TestCase):
+    def state(self, **kw):
+        return collect.classify(session(**kw), NOW)[0]
+
+    def test_not_found(self):
+        self.assertEqual(self.state(found=False, process="none"), "not_found")
+
+    def test_ended_when_process_exited(self):
+        self.assertEqual(self.state(process="exited"), "ended")
+
+    def test_blocked_on_asking_tool(self):
+        self.assertEqual(self.state(pending=[{"tool": "AskUserQuestion", "since": NOW - 10}]), "blocked")
+
+    def test_blocked_on_long_pending_short_tool(self):
+        self.assertEqual(self.state(agent_status="busy", pending=[{"tool": "Edit", "since": NOW - 600}]), "blocked")
+
+    def test_working(self):
+        self.assertEqual(self.state(agent_status="busy"), "working")
+
+    def test_stalled(self):
+        self.assertEqual(self.state(agent_status="busy", last_activity_ts=NOW - 45 * 60), "stalled")
+
+    def test_question(self):
+        self.assertEqual(self.state(last_assistant="Which option do you prefer?"), "question")
+
+    def test_ready_after_pr(self):
+        self.assertEqual(self.state(pr_links=[{"url": "https://github.com/o/r/pull/1", "ts": NOW - 30}]), "ready")
+
+    def test_dormant(self):
+        self.assertEqual(self.state(last_activity_ts=NOW - 3 * 86400), "dormant")
+
+    def test_interrupted_is_your_turn(self):
+        self.assertEqual(self.state(interrupted=True), "your_turn")
+
+    def test_your_turn(self):
+        self.assertEqual(self.state(), "your_turn")
+
+
+class Fingerprint(unittest.TestCase):
+    def test_changes_with_facts(self):
+        a = session(state="your_turn", last_user="one")
+        b = session(state="your_turn", last_user="two")
+        self.assertEqual(collect.fingerprint(a), collect.fingerprint(dict(a)))
+        self.assertNotEqual(collect.fingerprint(a), collect.fingerprint(b))
+
+
+class ClaudeTranscript(unittest.TestCase):
+    def test_parse(self):
+        ts = lambda off: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - off))
+        lines = [
+            {"type": "ai-title", "aiTitle": "Demo task"},
+            {"type": "user", "timestamp": ts(300), "cwd": "/tmp/demo-project",
+             "message": {"content": "Please fix the login bug"}},
+            {"type": "assistant", "timestamp": ts(200), "message": {"content": [
+                {"type": "text", "text": "Looking into it."},
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"description": "read file"}},
+                {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "make test"}}]}},
+            {"type": "user", "timestamp": ts(150), "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "pr-link", "prUrl": "https://github.com/demo/repo/pull/7", "prNumber": 7,
+             "prRepository": "demo/repo", "timestamp": ts(100)},
+        ]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\nnot json\n")
+        try:
+            facts = collect._parse_claude_transcript(fh.name)
+        finally:
+            os.unlink(fh.name)
+        self.assertEqual(facts["title"], "Demo task")
+        self.assertEqual(facts["last_user"], "Please fix the login bug")
+        self.assertEqual(facts["last_assistant"], "Looking into it.")
+        self.assertEqual([p["tool"] for p in facts["pending"]], ["Bash"])
+        self.assertEqual(facts["pr_links"][0]["number"], 7)
+
+
+class Clip(unittest.TestCase):
+    def test_clip_and_tail_clip(self):
+        self.assertEqual(collect._clip("abcdef", 4), "abc…")
+        self.assertEqual(collect._tail_clip("abcdef", 4), "…def")
+        self.assertEqual(collect._clip(None), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
