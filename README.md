@@ -84,8 +84,11 @@ for you. `loop/orchestrator.py` runs every 8 hours from launchd (`./install-loop
    every PR that touches the dashboard or menu bar code, and again on the live build after each release.
 5. **Reviewer** (agent) reviews the diff and the bug hunter's results; the developer fixes the comments. At most
    3 review rounds; still not approved -> `needs-human`.
-6. Green and approved -> squash-merge, then **release**: the live checkout fast-forwards to main, changed launch
-   scripts are reinstalled, a smoke test runs, and a GitHub release is tagged. The coordinator checks the smoke
+6. Green and approved -> the loop keeps the branch up to date with main and posts the approval as a commit
+   status (`afcc/review`). **GitHub's Auto-merge workflow** (`.github/workflows/auto-merge.yml`) merges the PR as
+   soon as that approval and green CI are on the same up-to-date commit; the loop itself never merges. Then the
+   coordinator runs the **release**: the live checkout fast-forwards to main, changed launch scripts are
+   reinstalled, a smoke test runs, and a GitHub release is tagged. The coordinator checks the smoke
    test, the logs and the bug hunter's findings, then files tickets or **rolls the release back** (a revert on
    main) and files fix tickets.
 
