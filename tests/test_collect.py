@@ -31,6 +31,26 @@ class EndsWithQuestion(unittest.TestCase):
     def test_statement(self):
         self.assertFalse(collect._ends_with_question("All tests pass and the change is committed."))
 
+    def test_question_answered_in_the_same_message(self):
+        self.assertFalse(collect._ends_with_question("Why did it fail? Because the build path was wrong. Fixed now."))
+
+    def test_question_followed_by_options(self):
+        self.assertTrue(collect._ends_with_question("Which approach do you prefer?\n\n1. Retry\n2. Skip"))
+        self.assertTrue(collect._ends_with_question("Which approach?\n- **Retry**\n- **Skip**"))
+
+    def test_question_to_the_user_followed_by_a_note(self):
+        self.assertTrue(collect._ends_with_question("Done. Want me to open a PR? Tests pass locally."))
+
+    def test_go_ahead_questions_followed_by_a_note(self):
+        for text in ("Ready to merge? Tests pass.", "Can we ship it? CI is green.",
+                     "Does this look right? Summary below.", "OK to proceed? I'll wait.",
+                     "Is this fine? The rest is unchanged."):
+            with self.subTest(text=text):
+                self.assertTrue(collect._ends_with_question(text))
+
+    def test_earlier_question_to_the_user_counts(self):
+        self.assertTrue(collect._ends_with_question("Want me to open a PR? Also, why did CI fail? Because of a flaky test."))
+
 
 class Classify(unittest.TestCase):
     def state(self, **kw):
@@ -69,6 +89,68 @@ class Classify(unittest.TestCase):
     def test_your_turn(self):
         self.assertEqual(self.state(), "your_turn")
 
+    def test_long_bash_without_hooks_is_working(self):
+        self.assertEqual(self.state(agent_status="busy", last_activity_ts=NOW - 10 * 60,
+                                    pending=[{"tool": "Bash", "since": NOW - 10 * 60}]), "working")
+
+
+class ClassifyWithHooks(unittest.TestCase):
+    BASH = [{"tool": "Bash", "since": NOW - 25 * 60, "summary": "rm -rf build/"}]
+
+    def classify(self, events, **kw):
+        kw = {"agent_status": "busy", "last_activity_ts": NOW - 25 * 60, "pending": self.BASH} | kw
+        return collect.classify(session(hook_events=events, **kw), NOW)
+
+    def test_permission_prompt_on_bash_is_blocked(self):
+        state, reason = self.classify({"permission": {"ts": NOW - 25 * 60 + 2, "message": "Needs permission"}})
+        self.assertEqual(state, "blocked")
+        self.assertIn("Bash", reason)
+        self.assertIn("rm -rf build/", reason)
+
+    def test_permission_prompt_within_a_minute(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 20}}, last_activity_ts=NOW - 25,
+                                 pending=[{"tool": "Bash", "since": NOW - 25}])
+        self.assertEqual(state, "blocked")
+
+    def test_permission_event_older_than_transcript_is_ignored(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 30 * 60}}, last_activity_ts=NOW - 60,
+                                 pending=[{"tool": "Bash", "since": NOW - 60}])
+        self.assertEqual(state, "working")
+
+    def test_ten_minute_test_run_is_not_blocked(self):
+        state, _ = self.classify({"stop": {"ts": NOW - 3600}}, last_activity_ts=NOW - 10 * 60,
+                                 pending=[{"tool": "Bash", "since": NOW - 10 * 60, "summary": "make test"}])
+        self.assertEqual(state, "working")
+
+    def test_stop_event_means_your_turn_not_stalled(self):
+        state, _ = self.classify({"stop": {"ts": NOW - 25 * 60 + 1}}, pending=[])
+        self.assertEqual(state, "your_turn")
+
+    def test_elicitation_is_blocked(self):
+        state, _ = self.classify({"asking": {"ts": NOW - 60}}, pending=[])
+        self.assertEqual(state, "blocked")
+
+    def test_later_tool_call_line_does_not_drop_the_prompt(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 60}}, last_activity_ts=NOW - 50, last_reply_ts=NOW - 70,
+                                 pending=[{"tool": "Bash", "since": NOW - 70}, {"tool": "Read", "since": NOW - 50}])
+        self.assertEqual(state, "blocked")
+
+    def test_tool_result_after_the_prompt_drops_it(self):
+        state, _ = self.classify({"permission": {"ts": NOW - 60}}, last_activity_ts=NOW - 30, last_reply_ts=NOW - 30,
+                                 pending=[{"tool": "Bash", "since": NOW - 70}])
+        self.assertEqual(state, "working")
+
+    def test_reason_names_the_tool_waiting_for_permission(self):
+        _, reason = self.classify({"permission": {"ts": NOW - 60}}, last_activity_ts=NOW - 30, last_reply_ts=NOW - 600,
+                                  pending=[{"tool": "Bash", "since": NOW - 600, "summary": "make test"},
+                                           {"tool": "Edit", "since": NOW - 65, "summary": "edit config"},
+                                           {"tool": "Read", "since": NOW - 30}])
+        self.assertIn("Edit", reason)
+
+    def test_exited_process_ignores_events(self):
+        state, _ = self.classify({"permission": {"ts": NOW}}, process="exited")
+        self.assertEqual(state, "ended")
+
 
 class Fingerprint(unittest.TestCase):
     def test_changes_with_facts(self):
@@ -91,6 +173,8 @@ class ClaudeTranscript(unittest.TestCase):
                 {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "make test"}}]}},
             {"type": "user", "timestamp": ts(150), "message": {"content": [
                 {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "assistant", "timestamp": ts(120), "message": {"content": [
+                {"type": "tool_use", "id": "t3", "name": "Edit", "input": {"description": "edit file"}}]}},
             {"type": "pr-link", "prUrl": "https://github.com/demo/repo/pull/7", "prNumber": 7,
              "prRepository": "demo/repo", "timestamp": ts(100)},
         ]
@@ -103,7 +187,9 @@ class ClaudeTranscript(unittest.TestCase):
         self.assertEqual(facts["title"], "Demo task")
         self.assertEqual(facts["last_user"], "Please fix the login bug")
         self.assertEqual(facts["last_assistant"], "Looking into it.")
-        self.assertEqual([p["tool"] for p in facts["pending"]], ["Bash"])
+        self.assertEqual([p["tool"] for p in facts["pending"]], ["Bash", "Edit"])
+        self.assertEqual(facts["last_activity_ts"], NOW - 120)
+        self.assertEqual(facts["last_reply_ts"], NOW - 150)  # the tool-call-only line can't answer a prompt
         self.assertEqual(facts["pr_links"][0]["number"], 7)
 
 

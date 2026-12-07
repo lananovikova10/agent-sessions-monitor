@@ -14,6 +14,8 @@ import shlex
 import time
 from datetime import datetime, timezone
 
+import hooks
+
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
 CODEX_DIR = os.path.join(HOME, ".codex")
@@ -79,16 +81,36 @@ def _pid_alive(pid: int | None) -> bool:
         return True
 
 
+_QUESTION_MARK = re.compile(r"\?(?=[\s*_)\]\"']|$)")
+_ASKING_PHRASE = re.compile(r"\b(let me know|tell me (if|whether|which)|should I|do you want|want me to|"
+                            r"if you'?re happy|shall I|which (one|option) )", re.I)
+# A question sentence that speaks to the user or asks for a go-ahead.
+_ADDRESSES_YOU = re.compile(r"\b(you|your|should I|want me|(can|could|may|shall) (I|we)|(ok|okay|ready) to|"
+                            r"(does|do|is|are) (this|that|it) (look|sound|seem|work)|"
+                            r"is (this|that|it) (ok|okay|fine|right|good))\b", re.I)
+# Lines that may follow a question without answering it: blanks, markdown leftovers, list items (options).
+_NOT_PROSE = re.compile(r"^[\s*_)\]\"'>#-]*$|^\s*([-*•+]|\d+[.)]|[A-Za-z][.)])\s")
+
+
 def _ends_with_question(text: str) -> bool:
-    """True when the closing part of a message asks the user something."""
+    """True when the closing part of a message asks the user something.
+
+    A question the message goes on to answer in prose ("Why did it fail? Because…") doesn't count,
+    unless it speaks to the user or asks for a go-ahead ("Ready to merge? Tests pass.").
+    """
     t = re.sub(r"```.*?```", " ", text, flags=re.S)
     t = re.sub(r"`[^`]*`", " ", t)
     t = re.sub(r"\(?https?://\S+", " ", t)
     tail = t.strip()[-500:]
-    if re.search(r"\?(?=[\s*_)\]\"']|$)", tail):
-        return True
-    return bool(re.search(r"\b(let me know|tell me (if|whether|which)|should I|do you want|want me to|"
-                          r"if you'?re happy|shall I|which (one|option) )", tail, re.I))
+    marks = list(_QUESTION_MARK.finditer(tail))
+    if marks:
+        rest = tail[marks[-1].end():]
+        if all(_NOT_PROSE.match(ln) for ln in rest.splitlines()):
+            return True
+        if any(_ADDRESSES_YOU.search(re.split(r"[.!?\n]\s", tail[:m.start()])[-1]) for m in marks):
+            return True
+        tail = rest
+    return bool(_ASKING_PHRASE.search(tail))
 
 
 # --------------------------------------------------------------------------- Claude Code
@@ -139,7 +161,7 @@ def _user_text(content) -> str | None:
 
 def _parse_claude_transcript(path: str) -> dict:
     last_user = last_assistant = title = None
-    last_user_ts = last_assistant_ts = last_activity_ts = None
+    last_user_ts = last_assistant_ts = last_activity_ts = last_reply_ts = None
     pending: dict[str, dict] = {}
     pr_links: dict[str, dict] = {}
     errors: list[str] = []
@@ -163,10 +185,14 @@ def _parse_claude_transcript(path: str) -> dict:
             if typ not in ("user", "assistant") or d.get("isSidechain"):
                 continue
             ts = _parse_ts(d.get("timestamp"))
-            if ts:
-                last_activity_ts = max(last_activity_ts or 0, ts)
             msg = d.get("message") or {}
             content = msg.get("content")
+            if ts:
+                last_activity_ts = max(last_activity_ts or 0, ts)
+                # A line holding only tool calls can't answer a prompt; anything else can.
+                if not (typ == "assistant" and isinstance(content, list) and content and all(
+                        isinstance(c, dict) and c.get("type") == "tool_use" for c in content)):
+                    last_reply_ts = max(last_reply_ts or 0, ts)
             if typ == "user":
                 if isinstance(content, list):
                     for c in content:
@@ -209,6 +235,7 @@ def _parse_claude_transcript(path: str) -> dict:
         "last_user": last_user, "last_user_ts": last_user_ts,
         "last_assistant": last_assistant, "last_assistant_ts": last_assistant_ts,
         "last_activity_ts": last_activity_ts,
+        "last_reply_ts": last_reply_ts,
         "pending": list(pending.values()),
         "pr_links": list(pr_links.values())[-3:],
         "recent_errors": errors[-3:],
@@ -239,6 +266,7 @@ def collect_claude(entry: dict, registry: list[dict]) -> dict:
         "found": bool(path),
         "resume_cmd": (f"cd {shlex.quote(cwd)} && claude --resume {session_id}" if cwd else f"claude --resume {session_id}")
                       if session_id else None,
+        "hook_events": hooks.read_events(session_id) if alive else {},
         **facts,
     }
 
@@ -407,8 +435,21 @@ def classify(s: dict, now: float) -> tuple[str, str]:
     if s.get("content_limited") and s.get("agent_status") != "busy":
         return "your_turn", "Cursor CLI keeps only your prompts locally, so the agent's reply can't be read."
     status = s.get("agent_status")
+    # Hook events (opt-in, see hooks.py) count while the transcript has nothing newer that could answer them
+    # (a line with only tool calls can't).
+    replied = s["last_reply_ts"] or 0 if "last_reply_ts" in s else activity
+    events = {k: e for k, e in (s.get("hook_events") or {}).items() if e.get("ts", 0) >= replied}
+    if "permission" in events:
+        ts = events["permission"]["ts"]
+        tool = next((p for p in reversed(pending) if (p.get("since") or 0) <= ts), pending[-1] if pending else None)
+        what = f" to use {tool['tool']}" + (f": {tool['summary']}" if tool.get("summary") else "") if tool else ""
+        return "blocked", f"Waiting for your permission{what}."
     if asking:
         return "blocked", f"Waiting on your answer ({asking[0]['tool']})."
+    if "asking" in events:
+        return "blocked", "Waiting on your answer to a tool's question."
+    if status == "busy" and ("stop" in events or "idle" in events):
+        status = "idle"  # the turn ended; the registry hasn't caught up
     if status == "busy":
         stuck = [p for p in pending if p.get("tool") not in LONG_RUNNING_TOOLS and p.get("since") and (now - p["since"]) / 60 >= PERMISSION_MINUTES]
         if stuck:
