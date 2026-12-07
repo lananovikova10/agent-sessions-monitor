@@ -94,6 +94,34 @@ class Settings(unittest.TestCase):
             with open(path + ".afcc-backup") as fh:
                 self.assertEqual(json.load(fh), {"model": "sonnet"})
 
+    def test_symlinked_settings_stay_a_link_and_keep_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "dotfiles"))
+            target = os.path.join(d, "dotfiles", "settings.json")
+            link = os.path.join(d, "settings.json")
+            with open(target, "w") as fh:
+                json.dump({"model": "sonnet"}, fh)
+            os.chmod(target, 0o600)
+            os.symlink(target, link)
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(hooks._edit_settings(lambda s: hooks.with_ours(s, CMD), link), 0)
+            self.assertTrue(os.path.islink(link))
+            with open(target) as fh:
+                self.assertIn("Notification", json.load(fh)["hooks"])
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+            self.assertTrue(os.path.exists(target + ".afcc-backup"))
+
+    def test_backup_keeps_the_original_across_edits(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            with open(path, "w") as fh:
+                json.dump({"model": "sonnet"}, fh)
+            with mock.patch("sys.stdout", io.StringIO()):
+                hooks._edit_settings(lambda s: hooks.with_ours(s, CMD), path)
+                hooks._edit_settings(hooks.without_ours, path)
+            with open(path + ".afcc-backup") as fh:
+                self.assertEqual(json.load(fh), {"model": "sonnet"})
+
     def test_invalid_settings_are_left_alone(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "settings.json")

@@ -52,7 +52,7 @@ advice_timeout_s = 300
 
 Claude Code doesn't record a pending permission prompt anywhere the monitor can read. Hooks fix that:
 
-- **Install:** `python3 -I monitor/hooks.py install` adds a `Notification` and a `Stop` hook to `~/.claude/settings.json` (the previous file is kept as `settings.json.afcc-backup`). `python3 -I monitor/hooks.py uninstall` removes them. Sessions that were already running may need a restart to pick them up.
+- **Install:** `python3 -I monitor/hooks.py install` adds a `Notification` and a `Stop` hook to `~/.claude/settings.json` (your file from before the first change is kept as `settings.json.afcc-backup`; if `settings.json` is a symlink, its target is edited and the link stays). `python3 -I monitor/hooks.py uninstall` removes them. Sessions that were already running may need a restart to pick them up.
 - **What they do:** on a permission prompt, an MCP question, an idle prompt or a finished turn, the hook writes the time to `state/hooks/<session id>.json`. It never prints, never blocks a session and changes no session file.
 - **How they're used:** an event counts while the session's transcript has nothing newer. A permission prompt shows as "Holding" (blocked) on the next menu refresh; a finished turn shows as your turn even if the registry still says busy. Without events, the rules above apply.
 

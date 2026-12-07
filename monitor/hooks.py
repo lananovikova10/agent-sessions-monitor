@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import time
 
@@ -144,16 +145,21 @@ def _edit_settings(change, path: str = SETTINGS) -> int:
     if new == settings:
         print(f"{path} already up to date.")
         return 0
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if text:
-        with open(path + ".afcc-backup", "w") as fh:
+    real = os.path.realpath(path)  # edit a symlink's target, so dotfile setups keep their link
+    os.makedirs(os.path.dirname(real), exist_ok=True)
+    backup = real + ".afcc-backup"
+    if text and not os.path.exists(backup):  # keep the file from before the first change
+        with open(backup, "w") as fh:
             fh.write(text)
-    tmp = path + ".afcc-tmp"
+    tmp = real + ".afcc-tmp"
     with open(tmp, "w") as fh:
         json.dump(new, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
-    os.replace(tmp, path)
-    print(f"Updated {path}" + (f" (previous version in {path}.afcc-backup)." if text else "."))
+    if os.path.exists(real):
+        shutil.copymode(real, tmp)
+    os.replace(tmp, real)
+    print(f"Updated {real}" + (f" (your file from before the first change is in {backup})."
+                               if os.path.exists(backup) else "."))
     return 0
 
 
