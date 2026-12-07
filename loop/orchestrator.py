@@ -14,6 +14,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -25,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import agents  # noqa: E402
 import bughunt  # noqa: E402
+import fixtures  # noqa: E402
 import gitops  # noqa: E402
 import guard  # noqa: E402
 import release  # noqa: E402
@@ -88,6 +90,19 @@ def hunt_public_line(h: dict | None) -> str:
     sc = h.get("scenarios") or []
     return (f"\n\n**Bug hunter:** {sum(1 for s in sc if s['result'] == 'pass')}/{len(sc)} scenarios passed, "
             f"{len(h.get('regressions') or [])} regressions (details and screenshots are kept privately).")
+
+
+CORE_SCENARIO = re.compile(r"^\s*(?:scenario\s*)?(1[01]?|[2-9])\b", re.I)
+
+
+def skipped_core(h: dict | None) -> list[str]:
+    """Core scenarios (1-9 and 11) the bug hunter skipped; 10 is the ticket's own and may be untestable."""
+    out = []
+    for s in (h or {}).get("scenarios") or []:
+        m = CORE_SCENARIO.match(s.get("name") or "")
+        if s.get("result") == "skip" and m and m.group(1) != "10":
+            out.append(s["name"])
+    return out
 
 
 def blocking_regressions(h: dict | None) -> list[dict]:
@@ -474,10 +489,12 @@ class Loop:
             return None
         out_dir = bughunt.new_run_dir(STATE_DIR, f"{slug(p['id'])}-{mode}")
         try:
-            builds = {}
+            builds, py = {}, bughunt._python()
             if mode == "pr":
                 builds["branch"] = bughunt.build(p["worktree"], ROOT, out_dir, "branch")
+                builds["branch-fixtures"] = fixtures.build(p["worktree"], out_dir, "branch-fixtures", py)
             builds["live"] = bughunt.build(ROOT, ROOT, out_dir, "live")
+            builds["live-fixtures"] = fixtures.build(ROOT, out_dir, "live-fixtures", py)
             with bughunt.Server(os.path.join(out_dir, "site")) as srv:
                 cfgp = bughunt.mcp_config(out_dir, srv.port, bh.get("playwright_mcp", "@playwright/mcp@0.0.86"))
                 task = json.dumps({
@@ -490,13 +507,22 @@ class Loop:
                     "team": self.L["linear_team"], "project": self.L["linear_project"],
                     "bug_label": bh.get("label", "bug-hunter"),
                 }, ensure_ascii=False, indent=1)
-                res, _ = self.agent("bughunter", task, cwd=ROOT, schema=agents.BUGHUNT_SCHEMA, mcp=True,
-                                    mcp_config=cfgp, tools=bughunt.BROWSER_TOOLS + agents.LINEAR_READ
-                                    + agents.LINEAR_WRITE + ["Read"])
+                kw = dict(cwd=ROOT, schema=agents.BUGHUNT_SCHEMA, mcp=True, mcp_config=cfgp,
+                          tools=bughunt.BROWSER_TOOLS + agents.LINEAR_READ + agents.LINEAR_WRITE + ["Read"])
+                res, sid = self.agent("bughunter", task, **kw)
+                skipped = skipped_core(res)
+                if skipped:  # core scenarios are required; ask once more, in the same session
+                    log.info("%s: bug hunter skipped core scenarios %s; asking it to run them", p["id"], skipped)
+                    res, _ = self.agent("bughunter", "You skipped required core scenarios: " + "; ".join(skipped)
+                                        + ". Open the fixture build again, run exactly those now, and return the "
+                                        "complete result with every scenario, including the ones you already ran.",
+                                        resume=sid, **kw)
         except Exception as exc:  # the bug hunter is advisory; a failure must not stop the pipeline
             log.warning("%s: bug hunter (%s) failed: %s", p["id"], mode, exc)
             return None
         res["dir"] = out_dir
+        with open(os.path.join(out_dir, "results.json"), "w") as fh:
+            json.dump(res, fh, indent=1, ensure_ascii=False)
         for r in res.get("regressions") or []:  # give the developer a copy it can open from its worktree
             f = bughunt.resolve_shot(out_dir, r.get("screenshot"))
             if f and mode == "pr":

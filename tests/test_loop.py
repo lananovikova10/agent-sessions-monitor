@@ -61,6 +61,13 @@ class Hunt(unittest.TestCase):
         self.assertIn("[high] regression: Copy broken", text)
         self.assertIn("did not run", orchestrator.hunt_feedback(None))
 
+    def test_skipped_core(self):
+        h = {"scenarios": [{"name": "4 Flight log", "result": "skip"}, {"name": "7. Radar", "result": "skip"},
+                           {"name": "10 LAN-5: Holding", "result": "skip"}, {"name": "11 States", "result": "skip"},
+                           {"name": "Extra check", "result": "skip"}, {"name": "2 Board", "result": "pass"}]}
+        self.assertEqual(orchestrator.skipped_core(h), ["4 Flight log", "7. Radar", "11 States"])
+        self.assertEqual(orchestrator.skipped_core(None), [])
+
     def test_only_high_and_medium_block(self):
         self.assertEqual([r["title"] for r in orchestrator.blocking_regressions(self.HUNT)], ["Copy broken"])
 
@@ -124,6 +131,25 @@ class Transient(unittest.TestCase):
                     "developer agent failed (error_max_budget_usd)",
                     "developer agent ran out of its 60-minute time limit"):
             self.assertFalse(gitops.is_transient(msg), msg)
+
+
+class Fixtures(unittest.TestCase):
+    def test_every_fixture_session_shows_its_state(self):
+        import shutil
+        import sys
+        import fixtures
+        with tempfile.TemporaryDirectory() as out:
+            res = fixtures.build(helpers.ROOT, out, "fx", sys.executable or shutil.which("python3"))
+            self.assertEqual(res["sweep"]["exit"], 0, res["sweep"]["output"])
+            self.assertEqual(res["menubar"]["exit"], 0)
+            got = {k[:39]: v for k, v in res["collected_states"].items()}
+            for name, state in res["expected_states"].items():
+                self.assertEqual(got.get(name[:39]), state, name)
+            with open(os.path.join(out, "site", "fx", "index.html")) as fh:
+                page = fh.read()
+            body = page[:page.index("<script>")]
+            self.assertNotIn("<img src=x", body)
+            self.assertNotIn(os.path.expanduser("~"), page)
 
 
 class Guard(unittest.TestCase):

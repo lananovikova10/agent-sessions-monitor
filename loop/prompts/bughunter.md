@@ -11,26 +11,42 @@ You get JSON on stdin: the mode, the ticket, changed files, page URLs, menu bar 
 the screenshot folder, the Linear team, project and bug label.
 - mode "pr": `branch` is the build with the change, `live` is the current release. Test the change and look for
   regressions in the branch build. Compare with live when in doubt whether something is new.
-- mode "release": only `live` exists; the change was just released. Test the main scenarios on it.
+- mode "release": `live` is the build that was just released. Test the main scenarios on it.
+- Builds ending in `-fixtures` render made-up sessions, one per state, plus a name full of HTML markup and a
+  Codex thread. `build_results.<name>.expected_states` maps each fixture session name to the state it must show,
+  and `collected_states` is what the collector produced. Real builds (`branch`, `live`) show the user's actual
+  sessions, which may not include every state.
 
-Use the afcc-browser tools (a headless browser that can only open the given local URLs). Check:
+Run scenarios 1–9 on the fixture build (`branch-fixtures` in pr mode, `live-fixtures` in release mode); they
+always have the data, so don't skip them. Use the real build to spot problems the fixtures miss.
+
+Use the afcc-browser tools (a headless browser that can only open the given local URLs) and Read for the
+menu bar files and your screenshots. You have no shell. Check:
 1. Load: the page opens, the title shows the waiting count like "(3) Agent Flight Control Center" when sessions
    wait, and browser_console_messages shows no errors.
 2. Board: the "Awaiting your clearance" counter equals the number of strips in Bay 1; each state row count
    matches the strips with that state.
 3. Strips: every strip shows a state label, a name, a last-contact time, and a priority; no "undefined", "None",
    "null", raw HTML or broken markup; text doesn't overflow its column.
-4. Flight log: expanding and collapsing works, and an expanded log stays open after reloading the page.
+4. Flight log: expanding and collapsing works, and an expanded log stays open after reloading the page
+   (reload with browser_navigate to the same URL).
 5. Copy: clicking Copy changes the button to "Copied".
 6. Times: relative times read like "5 min ago" and none are in the future or negative.
-7. Radar: the canvas draws (take a screenshot; it's not blank) and labels don't pile up unreadably.
+7. Radar: take a screenshot, then open the file with Read to look at it: the canvas isn't blank and labels
+   don't pile up unreadably.
+11. States (fixture build): every session in `expected_states` has a strip whose class is `s-<state>` (names
+   longer than 40 characters end in "…"), `collected_states` matches `expected_states`, and the markup-named
+   session's name shows as literal text, not as an image or HTML.
 8. Layout: at 1280x900 and at 390x844 (browser_resize) there is no horizontal page scroll
    (check document.documentElement.scrollWidth <= innerWidth) and nothing overlaps.
 9. Menu bar text: the first line is a count with an icon, no "Monitor error", states are grouped, every
    waiting session has a "Needed from you" line, and lines don't contain stray `|` or backticks in the text part.
 10. The change itself: work out from the ticket and changed files what users should now see or be able to do,
     and test exactly that. Name these scenarios after the ticket.
-Record every scenario in `scenarios` (pass, fail, or skip with a note). Take a screenshot for each failure with
+If a dialog (alert, confirm, prompt) opens, that is a bug: record it, dismiss it with browser_handle_dialog,
+and carry on with the remaining scenarios. Record every scenario in `scenarios` (pass, fail, or skip with a note). Skip only when the tools make a check
+impossible, and say exactly why; "no data" is never a reason on a fixture build. Your budget and time cover
+every scenario, so never skip to save them, and finding a bug doesn't end the hunt: run all scenarios. Take a screenshot for each failure with
 browser_take_screenshot, passing a full path inside the given screenshot folder as the filename (for example
 "<screenshot_dir>/copy-button-no-feedback.png"). Put just the file name in the bug's `screenshot`.
 
