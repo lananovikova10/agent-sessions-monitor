@@ -12,6 +12,7 @@ import tomllib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import advise as advise_mod  # noqa: E402
 import collect as collect_mod  # noqa: E402
+import factcache  # noqa: E402
 import render as render_mod  # noqa: E402
 import sources as sources_mod  # noqa: E402
 
@@ -59,8 +60,10 @@ def main() -> int:
     with open(args.config, "rb") as fh:
         cfg = tomllib.load(fh)
     settings = cfg.get("monitor", {})
-    entries, notices = sources_mod.discover(cfg)
-    sessions = collect_mod.collect(entries, cfg.get("discover", {}).get("exclude_prompts"))
+    facts = factcache.FactCache(os.path.join(STATE_DIR, "facts.json"))
+    entries, notices = sources_mod.discover(cfg, facts)
+    sessions = collect_mod.collect(entries, cfg.get("discover", {}).get("exclude_prompts"), facts)
+    facts.save()
 
     # Remember when each session first appeared, so new arrivals get flagged on the page.
     seen_path = os.path.join(STATE_DIR, "seen.json")
@@ -80,7 +83,7 @@ def main() -> int:
     else:
         advice, error = advise_mod.advise(sessions, cache, model=settings.get("model", "sonnet"),
                                           timeout=int(settings.get("advice_timeout_s", 300)))
-        _save_json(cache_path, cache | advice)
+        advise_mod.save_cache(cache_path, advice)
 
     _save_json(os.path.join(STATE_DIR, "latest.json"),
                {"checked_at": started, "error": error, "notices": notices, "sessions": sessions, "advice": advice})

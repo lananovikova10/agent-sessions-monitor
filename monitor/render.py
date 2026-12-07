@@ -70,11 +70,26 @@ def _log(label: str, who: str, text: str | None) -> str:
     return f'<section><h4><span>{who}</span> {label}</h4>{body}</section>'
 
 
+def outdated(s: dict, a: dict) -> bool:
+    """Advice exists but was written for older facts (the session moved on since)."""
+    return bool(a) and a.get("fingerprint") != s.get("fingerprint")
+
+
+def urgency(s: dict, a: dict) -> str:
+    """The advice's urgency while it matches the session; otherwise one from the state rules."""
+    if a and not outdated(s, a) and a.get("urgency"):
+        return a["urgency"]
+    if s["state"] in ("blocked", "question"):
+        return "now"
+    return "soon" if needs_you(s, a) else "later"
+
+
 def _strip(s: dict, a: dict) -> str:
     state = s["state"]
     steps = a.get("next_steps") or []
     project = os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
-    urgency = (a.get("urgency") or "later").upper()
+    old = outdated(s, a)
+    urgency_ = urgency(s, a).upper()
     prs = "".join(
         f'<a class="pr" href="{e(p["url"])}" target="_blank" rel="noopener">PR #{e(str(p.get("number") or "?"))}'
         f' <span>{e(str(p.get("repo") or ""))}</span></a>' for p in s.get("pr_links") or [])
@@ -83,7 +98,12 @@ def _strip(s: dict, a: dict) -> str:
     resume = s.get("resume_cmd")
     contact = (f'<div class="contact"><span class="lbl">Contact</span><code>{e(resume)}</code>'
                f'<button type="button" class="copy" data-copy="{e(resume)}">Copy</button></div>') if resume else ""
-    stale = '<span class="stale">advice not refreshed this sweep</span>' if a.get("stale") else ""
+    if old:  # the live state leads; the old steps stay, marked, until new advice arrives
+        stale = '<span class="stale">advice is from before the latest activity</span>'
+        headline, needed = s.get("reason") or "", ""
+    else:
+        stale = '<span class="stale">advice not refreshed this sweep</span>' if a.get("stale") else ""
+        headline, needed = a.get("headline") or s.get("reason") or "", a.get("needed_from_you") or ""
     instr = ('<ol class="instr">' + "".join(f"<li><span>{_inline(x)}</span></li>" for x in steps) + "</ol>") if steps else ""
     return f"""
 <article class="strip s-{state}" id="strip-{e(s['key'])}">
@@ -95,14 +115,14 @@ def _strip(s: dict, a: dict) -> str:
   </div>
   <div class="c-main">
     <div class="phase">{_label(state)}</div>
-    <p class="headline">{_inline(a.get('headline') or s.get('reason') or '')}{stale}</p>
-    {f'<p class="needed"><span class="lbl">Needed from you</span> {_inline(a["needed_from_you"])}</p>' if a.get('needed_from_you') and a['needed_from_you'].strip().lower() != 'nothing' else ''}
+    <p class="headline">{_inline(headline)}{stale}</p>
+    {f'<p class="needed"><span class="lbl">Needed from you</span> {_inline(needed)}</p>' if needed.strip() and needed.strip().lower() != 'nothing' else ''}
     {instr}
     {f'<div class="prs">{prs}</div>' if prs else ''}
   </div>
   <div class="c-time">
     <div><span class="lbl">Last contact</span><span class="val">{_rel(s.get('last_activity_ts'))}</span></div>
-    <div><span class="lbl">Priority</span><span class="val prio p-{urgency.lower()}">{e(urgency)}</span></div>
+    <div><span class="lbl">Priority</span><span class="val prio p-{e(urgency_.lower())}">{e(urgency_)}</span></div>
   </div>
   <details class="log" data-key="{e(s['key'])}">
     <summary>Flight log</summary>
@@ -146,13 +166,16 @@ def next_check(now: float, hours: range, weekdays: set[int]) -> float:
 
 
 def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | None = None, notices: list[str] | None = None,
-           checked_at: float | None = None, next_at: float | None = None, refresh_s: int = 300) -> None:
-    checked_at = checked_at or time.time()
+           checked_at: float | None = None, next_at: float | None = None, live_at: float | None = None,
+           refresh_s: int = 60) -> None:
+    """Write the page. checked_at: the sweep the advice comes from (None: never); live_at: when the states
+    were read (the menu bar's minute tick), defaulting to the sweep."""
+    live_at = live_at or checked_at or time.time()
     needs, rest = [], []
     for s in sessions:
         a = advice.get(s["key"], {})
         (needs if needs_you(s, a) else rest).append((s, a))
-    needs.sort(key=lambda p: (URGENCY_RANK.get(p[1].get("urgency"), 3), -(p[0].get("last_activity_ts") or 0)))
+    needs.sort(key=lambda p: (URGENCY_RANK.get(urgency(*p), 3), -(p[0].get("last_activity_ts") or 0)))
 
     counts: dict[str, int] = {}
     for s in sessions:
@@ -160,9 +183,10 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     board_rows = "".join(
         f'<li class="row s-{k}"><span class="lamp"></span><span class="what">{STATE_LABEL[k][1]}</span>{_flaps(counts[k])}</li>'
         for k in STATE_LABEL if counts.get(k))
-    now_count = sum(1 for _, a in needs if a.get("urgency") == "now")
+    now_count = sum(1 for s, a in needs if urgency(s, a) == "now")
 
-    lt = time.localtime(checked_at)
+    lt = time.localtime(live_at)
+    swept = time.localtime(checked_at) if checked_at else None
     atis = NATO[(lt.tm_yday * 24 + lt.tm_hour) % len(NATO)]
     blips = [{"name": str(s.get("name")), "state": s["state"],
               "h": int(hashlib.sha256(s["key"].encode()).hexdigest()[:8], 16) / 0xFFFFFFFF}
@@ -179,9 +203,11 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     page = TEMPLATE.format(
         title=(f"({len(needs)}) " if needs else "") + "Agent Flight Control Center",
         refresh=refresh_s,
+        refresh_text="minute" if refresh_s == 60 else f"{refresh_s // 60} minutes" if refresh_s % 60 == 0 else f"{refresh_s} seconds",
         atis=atis,
-        checked=time.strftime("%H:%M", lt),
-        checked_day=time.strftime("%a %d %b", lt),
+        live=time.strftime("%H:%M", lt),
+        checked=time.strftime("%H:%M", swept) if swept else "never",
+        checked_day=time.strftime("%a %d %b", swept) if swept else "",
         next_check=time.strftime("%a %H:%M", time.localtime(next_at)) if next_at else "—",
         needs_flaps=_flaps(len(needs)),
         now_line=(f'<span class="urgent">{now_count} need clearance now</span>' if now_count else
@@ -197,7 +223,7 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
         rest_n=len(rest),
         blips=json.dumps(blips).replace("</", "<\\/"),
     )
-    tmp = out_path + ".tmp"
+    tmp = f"{out_path}.{os.getpid()}.tmp"  # the sweep and the menu bar tick may write at the same time
     with open(tmp, "w") as fh:
         fh.write(page)
     os.replace(tmp, out_path)
@@ -359,7 +385,7 @@ footer code {{ background: var(--panel); }}
     <div>
       <div class="fac">AFCC · Agent sessions sector</div>
       <h1>Agent Flight Control Center</h1>
-      <div class="atis">Information <b>{atis}</b> · Sweep <b>{checked}</b> {checked_day} · Next sweep <b>{next_check}</b></div>
+      <div class="atis">Information <b>{atis}</b> · States <b>{live}</b> · Advice sweep <b>{checked}</b> {checked_day} · Next sweep <b>{next_check}</b></div>
     </div>
     <div class="clock"><span id="clock">--:--:--</span><small>Local time</small></div>
   </header>
@@ -387,8 +413,9 @@ footer code {{ background: var(--panel); }}
     <div class="bay-head"><h2>Bay 2 · Other traffic</h2><span class="lbl">{rest_n} strips</span></div>
     <div class="rack">{rest}</div>
   </section>
-  <footer>Read-only. The center advises; your agents fly. Sweeps hourly 09:00–20:00, Monday–Friday, and new sessions
-    join on the next sweep. This page reloads every 5 minutes. Pin, exclude or change sources in <code>sessions.toml</code>.</footer>
+  <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
+    comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
+    This page reloads every {refresh_text}. Pin, exclude or change sources in <code>sessions.toml</code>.</footer>
 </main>
 <script>
 (function () {{

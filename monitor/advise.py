@@ -4,7 +4,9 @@ Advice is cached by session fingerprint, so unchanged sessions cost nothing.
 """
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -60,6 +62,26 @@ def _run_claude(payload: str, model: str, timeout: int) -> dict:
     if start < 0 or end < 0:
         raise RuntimeError(f"No JSON in advice reply: {text[:300]}")
     return json.loads(text[start:end + 1])
+
+
+def save_cache(path: str, new: dict) -> dict:
+    """Merge new advice into the cache file on disk and return the result.
+
+    The hourly sweep and the menu bar's one-session advice job both write it, so the merge re-reads the
+    file under a lock instead of overwriting it with what was read minutes earlier."""
+    with open(path + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path) as fh:
+                current = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            current = {}
+        merged = (current if isinstance(current, dict) else {}) | new
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            json.dump(merged, fh, indent=2, default=str, ensure_ascii=False)
+        os.replace(tmp, path)
+    return merged
 
 
 def advise(sessions: list[dict], cache: dict, model: str = "sonnet", timeout: int = 300) -> tuple[dict, str | None]:

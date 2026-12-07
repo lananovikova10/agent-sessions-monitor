@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 
 import helpers  # noqa: F401
@@ -37,6 +38,49 @@ class Render(unittest.TestCase):
     def test_empty_bay(self):
         page = self.render([])
         self.assertIn("Bay clear", page)
+
+    def test_reloads_every_minute(self):
+        page = self.render([])
+        self.assertIn('<meta http-equiv="refresh" content="60">', page)
+        self.assertIn("This page reloads every minute.", page)
+
+    def test_advice_older_than_latest_activity_is_marked(self):
+        advice = {"a": {"fingerprint": "old", "needs_you": True, "urgency": "now", "headline": "Answer the demo question",
+                        "needed_from_you": "Pick a database", "next_steps": ["Reply \"use SQLite\""]}}
+        page = self.render([strip("a", "working", reason="Agent is working.")], advice)
+        self.assertIn("advice is from before the latest activity", page)
+        self.assertIn("Agent is working.", page)          # the live state leads
+        self.assertNotIn("Answer the demo question", page)
+        self.assertNotIn("Pick a database", page)
+        self.assertIn("use SQLite", page)                 # old steps stay, marked
+        self.assertIn('prio p-later', page)               # not "now" any more
+        self.assertIn("<title>Agent Flight Control Center</title>", page)
+
+    def test_matching_advice_is_shown_unmarked(self):
+        advice = {"a": {"fingerprint": "fa", "needs_you": True, "urgency": "now", "headline": "Answer the demo question",
+                        "needed_from_you": "Pick a database", "next_steps": []}}
+        page = self.render([strip("a", "question")], advice)
+        self.assertIn("Answer the demo question", page)
+        self.assertIn("Pick a database", page)
+        self.assertNotIn("advice is from before", page)
+
+    def test_header_shows_live_time_and_sweep(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "index.html")
+            render.render([], {}, out, checked_at=None, live_at=1_800_000_000)
+            with open(out) as fh:
+                page = fh.read()
+        live = time.strftime("%H:%M", time.localtime(1_800_000_000))
+        self.assertIn(f"States <b>{live}</b>", page)
+        self.assertIn("Advice sweep <b>never</b>", page)
+
+
+class Urgency(unittest.TestCase):
+    def test_rules_when_advice_is_outdated(self):
+        self.assertEqual(render.urgency(strip("a", "question"), {"fingerprint": "old", "urgency": "later"}), "now")
+        self.assertEqual(render.urgency(strip("a", "your_turn"), {}), "soon")
+        self.assertEqual(render.urgency(strip("a", "working"), {"fingerprint": "old", "urgency": "now"}), "later")
+        self.assertEqual(render.urgency(strip("a", "working"), {"fingerprint": "fa", "urgency": "now"}), "now")
 
 
 class NeedsYou(unittest.TestCase):

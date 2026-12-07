@@ -1,6 +1,12 @@
+import json
+import os
+import tempfile
+import time
 import unittest
+from unittest import mock
 
 import helpers  # noqa: F401
+import advise
 import menubar
 import sources
 
@@ -17,6 +23,98 @@ class Menubar(unittest.TestCase):
         self.assertEqual(menubar.ago(None, 100), "no activity")
         self.assertEqual(menubar.ago(100, 110), "just now")
         self.assertEqual(menubar.ago(0.001, 3 * 86400), "3 days ago")
+
+
+NOW = 1_800_000_000.0
+
+
+def live(key, state, fp, idle_s=600, kind="claude"):
+    return {"key": key, "kind": kind, "state": state, "name": key, "fingerprint": fp, "reason": "Turn finished.",
+            "last_activity_ts": NOW - idle_s}
+
+
+class DueForAdvice(unittest.TestCase):
+    def test_only_sessions_that_need_you_with_outdated_advice(self):
+        sessions = [live("a", "question", "f1"), live("b", "working", "f2"), live("c", "your_turn", "f3"),
+                    live("d", "your_turn", "f4", idle_s=30), live("e", "question", "f5", kind="air"),
+                    live("f", "your_turn", "f6"), live("g", "dormant", "f7")]
+        advice = {"a": {"fingerprint": "old"}, "c": {"fingerprint": "f3"}}
+        asked = {"f": "f6"}
+        # b works, c's advice matches, d is too recent, e is Air, f was already asked for, g is dormant
+        self.assertEqual(menubar.due_for_advice(sessions, advice, asked, NOW), ["a"])
+
+    def test_batch_is_capped(self):
+        sessions = [live(f"s{i}", "your_turn", f"f{i}") for i in range(9)]
+        self.assertEqual(len(menubar.due_for_advice(sessions, {}, {}, NOW)), menubar.ADVICE_BATCH)
+
+
+class LiveTick(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        state = os.path.join(self.dir.name, "state")
+        os.makedirs(state)
+        self.patches = [mock.patch.object(menubar, "STATE_DIR", state),
+                        mock.patch.object(menubar, "ASKED", os.path.join(state, "advice-asked.json")),
+                        mock.patch.object(menubar, "ADVISE_LOCK", os.path.join(state, "advise.lock")),
+                        mock.patch.object(menubar, "DASHBOARD", os.path.join(self.dir.name, "dashboard", "index.html")),
+                        mock.patch.object(menubar, "_config", lambda: {"monitor": {}})]
+        for p in self.patches:
+            p.start()
+        self.state = state
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.dir.cleanup()
+
+    def test_no_advice_requests_outside_swiftbar(self):
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(menubar.subprocess, "Popen") as popen:
+            os.environ.pop("SWIFTBAR", None)
+            self.assertEqual(menubar.request_advice([live("a", "question", "f1")], {}, NOW), [])
+            popen.assert_not_called()
+
+    def test_request_starts_one_job_and_remembers_it(self):
+        sessions = [live("a", "question", "f1")]
+        with mock.patch.dict(os.environ, {"SWIFTBAR": "1"}), mock.patch.object(menubar.subprocess, "Popen") as popen, \
+                mock.patch.object(menubar, "ROOT", self.dir.name):
+            self.assertEqual(menubar.request_advice(sessions, {}, NOW), ["a"])
+            self.assertEqual(menubar.request_advice(sessions, {}, NOW), [])  # asked already for these facts
+        self.assertEqual(popen.call_count, 1)
+        self.assertEqual(popen.call_args[0][0][-2:], ["--advise", "a"])
+
+    def test_advise_now_merges_advice_and_renders_the_page(self):
+        with open(os.path.join(self.state, "advice.json"), "w") as fh:
+            json.dump({"other": {"fingerprint": "x", "headline": "Kept"}}, fh)
+        sessions = [live("a", "question", "f1")]
+        fresh = {"a": {"fingerprint": "f1", "needs_you": True, "urgency": "now", "headline": "Pick a demo database",
+                       "next_steps": ["Reply \"use SQLite\""]}}
+        with mock.patch.object(menubar, "snapshot", lambda: (sessions, {}, {})), \
+                mock.patch.object(menubar.advise_mod, "advise", lambda todo, cache, **kw: (fresh, None)), \
+                mock.patch("sys.stdout"):
+            menubar.advise_now(["a"])
+        with open(os.path.join(self.state, "advice.json")) as fh:
+            saved = json.load(fh)
+        self.assertEqual(set(saved), {"other", "a"})
+        with open(menubar.DASHBOARD) as fh:
+            self.assertIn("Pick a demo database", fh.read())
+
+    def test_write_page_uses_live_states(self):
+        menubar.write_page([live("a", "question", "f1")], {}, {"checked_at": NOW - 3600}, NOW)
+        with open(menubar.DASHBOARD) as fh:
+            page = fh.read()
+        self.assertIn("<title>(1) Agent Flight Control Center</title>", page)
+        self.assertIn(f"States <b>{time.strftime('%H:%M', time.localtime(NOW))}</b>", page)
+
+
+class SaveAdvice(unittest.TestCase):
+    def test_merges_with_what_is_on_disk(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "advice.json")
+            advise.save_cache(path, {"a": {"headline": "one"}})
+            merged = advise.save_cache(path, {"b": {"headline": "two"}})
+            self.assertEqual(set(merged), {"a", "b"})
+            with open(path) as fh:
+                self.assertEqual(json.load(fh), merged)
 
 
 class Discover(unittest.TestCase):
