@@ -20,7 +20,7 @@ BROWSER = "afcc-browser"
 BROWSER_TOOLS = [f"mcp__{BROWSER}__{t}" for t in (
     "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_take_screenshot", "browser_click",
     "browser_hover", "browser_press_key", "browser_resize", "browser_wait_for", "browser_console_messages",
-    "browser_evaluate", "browser_tabs", "browser_close")]
+    "browser_evaluate", "browser_tabs", "browser_close", "browser_handle_dialog")]
 UI_PATHS = ("monitor/", "run.sh", "menubar/", "install-menubar.sh", "sessions.toml")
 
 
