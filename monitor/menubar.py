@@ -9,6 +9,10 @@ is older than its latest activity, it starts a background job that asks for advi
   menubar.py --copy KEY      copy that session's resume command to the clipboard
   menubar.py --sweep         start a full sweep with advice in the background
   menubar.py --advise KEY..  ask for advice for these sessions now (started by the menu, in the background)
+  menubar.py --dismiss HOW KEY [FINGERPRINT]
+                             snooze (1h, tomorrow, change), mark done or mute a session (see dismiss.py)
+  menubar.py --undismiss KEY bring a dismissed session back
+Dismissals are stored in state/dismissed.json only.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import tomllib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import advise as advise_mod  # noqa: E402
 import collect  # noqa: E402
+import dismiss  # noqa: E402
 import factcache  # noqa: E402
 import render  # noqa: E402
 import run as run_mod  # noqa: E402
@@ -96,8 +101,13 @@ def snapshot() -> tuple[list[dict], dict, dict]:
     for s in live:
         first = seen.get(s["key"])
         s["is_new"] = first is None or (bool(first) and time.time() - first < 5400)
+    dismiss.apply(live, dismiss.load(_dismissed_path()), time.time())
     advice = _load(os.path.join(STATE_DIR, "advice.json"), {})
     return live, advice, latest
+
+
+def _dismissed_path() -> str:
+    return os.path.join(STATE_DIR, "dismissed.json")
 
 
 def write_page(sessions: list[dict], advice: dict, latest: dict, now: float) -> None:
@@ -114,7 +124,8 @@ def due_for_advice(sessions: list[dict], advice: dict, asked: dict, now: float) 
     due = []
     for s in sessions:
         a = advice.get(s["key"], {})
-        if s.get("kind") == "air" or s["state"] not in render.RULE_NEEDS_YOU or not s.get("fingerprint"):
+        if s.get("kind") == "air" or s["state"] not in render.RULE_NEEDS_YOU or not s.get("fingerprint") \
+                or s.get("dismissed"):
             continue
         if a.get("fingerprint") == s["fingerprint"] or asked.get(s["key"]) == s["fingerprint"]:
             continue
@@ -194,6 +205,45 @@ def wrapped(prefix: str, text: str, indent: str = "--", **params) -> list[str]:
     return [indent + x for x in out]
 
 
+def action(text: str, *args: str, sfimage: str | None = None) -> str:
+    """A menu item that runs this script with args, then refreshes the menu."""
+    params = {f"param{i}": v for i, v in enumerate(["-I", os.path.abspath(__file__), *args], start=1)}
+    return line(text, bash=PY, **params, terminal="false", refresh="true", sfimage=sfimage)
+
+
+def dismiss_items(s: dict, mine: bool) -> list[str]:
+    """Submenu items to snooze, mark done or mute a session, or to bring a dismissed one back."""
+    key, fp = s["key"], s.get("fingerprint") or ""
+    if s.get("dismissed"):
+        return ["-----", action("--Bring back", "--undismiss", key, sfimage="arrow.uturn.backward")]
+    out = ["-----"]
+    if mine:
+        out += [line("--Snooze", sfimage="moon.zzz"),
+                action("----For 1 hour", "--dismiss", "1h", key),
+                action("----Until tomorrow morning", "--dismiss", "tomorrow", key),
+                action("----Until it changes", "--dismiss", "change", key, fp),
+                action("--Done · hide until new activity", "--dismiss", "done", key, fp, sfimage="checkmark.circle")]
+    out.append(action(f"--Mute automation · never flag “{s.get('name')}”", "--dismiss", "mute", key,
+                      sfimage="speaker.slash"))
+    return out
+
+
+def set_dismissal(how: str, key: str, fingerprint: str | None = None) -> None:
+    """Record or undo ("undo") a dismissal in state/dismissed.json, then re-render the page. Never touches a session."""
+    now = time.time()
+    sessions, advice, latest = snapshot()
+    s = next((x for x in sessions if x["key"] == key), None)
+    if s is None:
+        return  # gone since the menu was drawn
+    path = _dismissed_path()
+    if how == "undo":
+        dismiss.undo(path, s)
+    else:
+        dismiss.dismiss(path, s, how, now, fingerprint, sessions)
+    dismiss.apply(sessions, dismiss.load(path), now)
+    write_page(sessions, advice, latest, now)
+
+
 def menu() -> str:
     now = time.time()
     try:
@@ -227,18 +277,22 @@ def menu() -> str:
     out.append("---")
 
     by_state: dict[str, list[dict]] = {}
-    for s in sessions:
-        by_state.setdefault(s["state"], []).append(s)
+    for s in sessions:  # snoozed, done and muted sessions wait in their own group at the bottom
+        by_state.setdefault("dismissed" if s.get("dismissed") else s["state"], []).append(s)
     for state in sorted(by_state, key=lambda k: collect.STATE_ORDER.get(k, 99)):
         group = sorted(by_state[state], key=lambda s: -(s.get("last_activity_ts") or 0))
-        out.append(line(f"{render.STATE_LABEL.get(state, (state,))[0].upper()} · {len(group)}", size=11, color="gray"))
+        label = "Dismissed" if state == "dismissed" else render.STATE_LABEL.get(state, (state,))[0]
+        out.append(line(f"{label.upper()} · {len(group)}", size=11, color="gray"))
         for s in group:
             a = advice.get(s["key"], {})
             fresh = a.get("fingerprint") == s.get("fingerprint")
             mine = render.needs_you(s, a)
             title = f"{s['name']}  ·  {ago(s.get('last_activity_ts'), now)}" + ("  · NEW" if s.get("is_new") else "")
-            out.append(line(title, sfimage=SYMBOL.get(state, "circle"), color=COLOR.get(state) if mine else None,
+            out.append(line(title, sfimage=SYMBOL.get(s["state"], "circle"), color=COLOR.get(s["state"]) if mine else None,
                             href=f"file://{DASHBOARD}", tooltip=clean(a.get("headline") or s.get("reason") or "")))
+            if s.get("dismissed"):
+                out.append(line(f"--{s['dismissed'].get('label')} · "
+                                f"{render.STATE_LABEL.get(s['state'], (s['state'],))[0]}", color="gray", size=12))
             needed = a.get("needed_from_you") if fresh else None
             if not needed:
                 needed = (a.get("headline") if fresh and mine else None) or (s.get("reason") if mine else "Nothing right now")
@@ -260,6 +314,7 @@ def menu() -> str:
             if s.get("resume_cmd"):
                 out.append(line("--Copy resume command", bash=PY, param1="-I", param2=os.path.abspath(__file__),
                                 param3="--copy", param4=s["key"], terminal="false", sfimage="doc.on.doc"))
+            out += dismiss_items(s, mine)
     out += ["---",
             line("Open Agent Flight Control Center", href=f"file://{DASHBOARD}", sfimage="rectangle.grid.1x2"),
             line("Run a full sweep with advice now", bash=PY, param1="-I", param2=os.path.abspath(__file__),
@@ -290,5 +345,9 @@ if __name__ == "__main__":
         sweep()
     elif len(sys.argv) > 2 and sys.argv[1] == "--advise":
         advise_now(sys.argv[2:])
+    elif len(sys.argv) > 3 and sys.argv[1] == "--dismiss" and sys.argv[2] in dismiss.ACTIONS:
+        set_dismissal(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else None)
+    elif len(sys.argv) > 2 and sys.argv[1] == "--undismiss":
+        set_dismissal("undo", sys.argv[2])
     else:
         print(menu())

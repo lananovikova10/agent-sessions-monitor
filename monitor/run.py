@@ -12,6 +12,7 @@ import tomllib
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import advise as advise_mod  # noqa: E402
 import collect as collect_mod  # noqa: E402
+import dismiss as dismiss_mod  # noqa: E402
 import factcache  # noqa: E402
 import render as render_mod  # noqa: E402
 import sources as sources_mod  # noqa: E402
@@ -74,6 +75,8 @@ def main() -> int:
         s["first_seen"] = seen[s["key"]] or None
         s["is_new"] = bool(seen[s["key"]]) and started - seen[s["key"]] < 3600 * 1.5
     _save_json(seen_path, seen)
+    # Snoozed, done and muted sessions (from the menu bar) don't count as needing you while that holds.
+    dismiss_mod.apply(sessions, dismiss_mod.load(os.path.join(STATE_DIR, "dismissed.json")), started)
 
     cache_path = os.path.join(STATE_DIR, "advice.json")
     cache = {} if args.force else _load_json(cache_path, {})
@@ -90,7 +93,7 @@ def main() -> int:
     render_mod.render(sessions, advice, DASHBOARD, error=error, notices=notices, checked_at=started,
                       next_at=render_mod.next_check(started, HOURS, WEEKDAYS))
 
-    needs = [s["name"] for s in sessions if advice.get(s["key"], {}).get("needs_you")]
+    needs = [s["name"] for s in sessions if render_mod.needs_you(s, advice.get(s["key"], {}))]
     new = [s["name"] for s in sessions if s.get("is_new")]
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(sessions)} sessions in {time.time() - started:.0f}s; "
           f"new: {', '.join(new) or 'none'}; "
