@@ -10,12 +10,12 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import time
 from datetime import datetime, timezone
 
 import factcache
 import hooks
+import sources
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
@@ -276,9 +276,9 @@ def collect_claude(entry: dict, registry: list[dict], cache=None) -> dict:
         "process": "running" if alive else ("exited" if meta else "none"),
         "agent_status": (meta or {}).get("status") if alive else None,
         "status_since": ((meta or {}).get("statusUpdatedAt") or 0) / 1000 or None,
+        "pid": meta.get("pid") if alive else None,  # finds the terminal tab it runs in (launch.py)
         "found": bool(path),
-        "resume_cmd": (f"cd {shlex.quote(cwd)} && claude --resume {session_id}" if cwd else f"claude --resume {session_id}")
-                      if session_id else None,
+        "resume_cmd": sources.resume_cmd("claude --resume", session_id, cwd),
         "hook_events": hooks.read_events(session_id) if alive else {},
         **facts,
     }
@@ -409,8 +409,8 @@ def collect_codex(entry: dict, index: dict[str, dict], cache=None, rollouts: lis
         "process": "unknown",
         "agent_status": ("busy" if facts.get("turn_open") else "idle") if facts else None,
         "found": bool(path),
-        "resume_cmd": f"codex resume {thread_id}" if thread_id else None,
         **facts,
+        "resume_cmd": sources.resume_cmd("codex resume", thread_id, facts.get("cwd")),
     }
 
 
@@ -497,7 +497,6 @@ def _display_name(s: dict, e: dict) -> str:
 def collect(entries: list[dict], exclude_prompts: list[str] | None = None, cache=None) -> list[dict]:
     """Facts and state per entry. Pass a factcache.FactCache to skip re-reading unchanged files (then save it)."""
     import fnmatch
-    import sources
     now = _now()
     registry = _claude_registry()
     index = _codex_index()

@@ -86,6 +86,19 @@ def urgency(s: dict, a: dict) -> str:
     return "soon" if needs_you(s, a) else "later"
 
 
+def anchor(key: str) -> str:
+    """The id of a session's strip, which menu bar links jump to."""
+    return f"strip-{key}"
+
+
+def jump_page(href: str) -> str:
+    """A page that sends the browser on to href (the dashboard at a strip) from inside the browser."""
+    return (f'<!doctype html><meta charset="utf-8"><title>Agent Flight Control Center</title>'
+            f'<meta http-equiv="refresh" content="0; url={e(href)}">'
+            f'<script>location.replace({json.dumps(href)})</script>'
+            f'<a href="{e(href)}">Agent Flight Control Center</a>')
+
+
 def _strip(s: dict, a: dict) -> str:
     state = s["state"]
     steps = a.get("next_steps") or []
@@ -97,6 +110,9 @@ def _strip(s: dict, a: dict) -> str:
         f' <span>{e(str(p.get("repo") or ""))}</span></a>' for p in s.get("pr_links") or [])
     pending = "".join(f'<li><code>{e(str(p.get("tool")))}</code> {e(p.get("summary") or "")}</li>'
                       for p in s.get("pending") or [])
+    url = str(s.get("web_url") or "")
+    if url.startswith(("https://", "http://")):
+        prs = f'<a class="pr" href="{e(url)}" target="_blank" rel="noopener">Open task page</a>' + prs
     resume = s.get("resume_cmd")
     contact = (f'<div class="contact"><span class="lbl">Contact</span><code>{e(resume)}</code>'
                f'<button type="button" class="copy" data-copy="{e(resume)}">Copy</button></div>') if resume else ""
@@ -108,7 +124,7 @@ def _strip(s: dict, a: dict) -> str:
         headline, needed = a.get("headline") or s.get("reason") or "", a.get("needed_from_you") or ""
     instr = ('<ol class="instr">' + "".join(f"<li><span>{_inline(x)}</span></li>" for x in steps) + "</ol>") if steps else ""
     return f"""
-<article class="strip s-{state}" id="strip-{e(s['key'])}">
+<article class="strip s-{state}" id="{e(anchor(s['key']))}">
   <div class="c-call">
     <div class="callsign">{e(str(s.get('name')))}{'<span class="new">New</span>' if s.get('is_new') else ''}</div>
     <div class="type"><span>{TYPE_CODE.get(s['kind'], s['kind'].upper()[:4])}</span><span>SQ {_squawk(s)}</span></div>
@@ -311,7 +327,9 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 
 .strip {{ display: grid; grid-template-columns: 236px minmax(0, 1fr) 150px; grid-template-areas: "call main time" "log log log";
   background: linear-gradient(var(--paper), var(--paper-2)); color: var(--paper-ink); border-radius: 3px;
-  border-left: 14px solid var(--c); box-shadow: 0 1px 0 rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.08); min-width: 0; }}
+  border-left: 14px solid var(--c); box-shadow: 0 1px 0 rgba(0,0,0,.35), inset 0 0 0 1px rgba(0,0,0,.08); min-width: 0;
+  scroll-margin-top: 16px; }}
+.strip:target {{ outline: 3px solid var(--flap-ink); outline-offset: 2px; }}
 .strip > div {{ padding: 10px 14px; min-width: 0; }}
 .c-call {{ grid-area: call; border-right: 1px solid var(--paper-rule); display: grid; gap: 4px; align-content: start; }}
 .c-main {{ grid-area: main; display: grid; gap: 6px; align-content: start; }}
@@ -420,7 +438,7 @@ footer code {{ background: var(--panel); }}
   </section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
     comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
-    This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
+    This page reloads every {refresh_text}. Open, snooze, mark done or mute a session from its menu bar submenu. Pin,
     exclude or change sources in <code>sessions.toml</code>.</footer>
 </main>
 <script>
