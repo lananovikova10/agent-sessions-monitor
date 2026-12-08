@@ -7,6 +7,9 @@ is older than its latest activity, it starts a background job that asks for advi
 
   menubar.py                 print the SwiftBar menu (and update the dashboard page)
   menubar.py --copy KEY      copy that session's resume command to the clipboard
+  menubar.py --open KEY      put you back in that session: its web page, its running window, or a new terminal
+                             window running its resume command (see launch.py)
+  menubar.py --show KEY      open the dashboard at that session's strip
   menubar.py --sweep         start a full sweep with advice in the background
   menubar.py --advise KEY..  ask for advice for these sessions now (started by the menu, in the background)
   menubar.py --dismiss HOW KEY [FINGERPRINT]
@@ -24,12 +27,14 @@ import sys
 import textwrap
 import time
 import tomllib
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import advise as advise_mod  # noqa: E402
 import collect  # noqa: E402
 import dismiss  # noqa: E402
 import factcache  # noqa: E402
+import launch  # noqa: E402
 import render  # noqa: E402
 import run as run_mod  # noqa: E402
 import sources  # noqa: E402
@@ -205,10 +210,21 @@ def wrapped(prefix: str, text: str, indent: str = "--", **params) -> list[str]:
     return [indent + x for x in out]
 
 
-def action(text: str, *args: str, sfimage: str | None = None) -> str:
-    """A menu item that runs this script with args, then refreshes the menu."""
-    params = {f"param{i}": v for i, v in enumerate(["-I", os.path.abspath(__file__), *args], start=1)}
-    return line(text, bash=PY, **params, terminal="false", refresh="true", sfimage=sfimage)
+def action(text: str, *args: str, refresh: bool = True, **params) -> str:
+    """A menu item that runs this script with args, then (unless refresh=False) refreshes the menu."""
+    argv = {f"param{i}": v for i, v in enumerate(["-I", os.path.abspath(__file__), *args], start=1)}
+    return line(text, bash=PY, **argv, terminal="false", refresh="true" if refresh else None, **params)
+
+
+def open_item(s: dict) -> str | None:
+    """The submenu item that puts you back in the session (see launch.py), if it can."""
+    how = launch.plan(s)
+    if how == "web":
+        return line(f"--{launch.LABEL[how]}", href=launch.web_url(s), sfimage="safari")
+    if how:
+        return action(f"--{launch.LABEL[how]}", "--open", s["key"], refresh=False,
+                      sfimage="terminal" if how == "terminal" else "macwindow")
+    return None
 
 
 def dismiss_items(s: dict, mine: bool) -> list[str]:
@@ -288,8 +304,9 @@ def menu() -> str:
             fresh = a.get("fingerprint") == s.get("fingerprint")
             mine = render.needs_you(s, a)
             title = f"{s['name']}  ·  {ago(s.get('last_activity_ts'), now)}" + ("  · NEW" if s.get("is_new") else "")
-            out.append(line(title, sfimage=SYMBOL.get(s["state"], "circle"), color=COLOR.get(s["state"]) if mine else None,
-                            href=f"file://{DASHBOARD}", tooltip=clean(a.get("headline") or s.get("reason") or "")))
+            out.append(action(title, "--show", s["key"], refresh=False, sfimage=SYMBOL.get(s["state"], "circle"),
+                              color=COLOR.get(s["state"]) if mine else None,
+                              tooltip=clean(a.get("headline") or s.get("reason") or "")))
             if s.get("dismissed"):
                 out.append(line(f"--{s['dismissed'].get('label')} · "
                                 f"{render.STATE_LABEL.get(s['state'], (s['state'],))[0]}", color="gray", size=12))
@@ -309,6 +326,9 @@ def menu() -> str:
             out.append(line(f"--Last activity: {ago(s.get('last_activity_ts'), now)} ({stamp})", size=12))
             project = os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
             out.append(line(f"--{s.get('app') or s['kind']} · {project}", color="gray", size=11))
+            item = open_item(s)
+            if item:
+                out.append(item)
             for p in (s.get("pr_links") or [])[-3:]:
                 out.append(line(f"--Open PR #{p.get('number')} ({p.get('repo')})", href=p["url"], sfimage="arrow.up.right.square"))
             if s.get("resume_cmd"):
@@ -333,6 +353,25 @@ def copy(key: str) -> None:
         subprocess.run(["pbcopy"], input=cmd, text=True)
 
 
+def open_session(key: str) -> None:
+    """Put you back in a session, read live at the click (see launch.py)."""
+    sessions, _, _ = snapshot()
+    s = next((x for x in sessions if x["key"] == key), None)
+    if s is not None:
+        launch.open_session(s, _config().get("monitor", {}).get("terminal"))
+
+
+def show(key: str) -> None:
+    """Open the dashboard at a session's strip. macOS drops the #fragment of a file URL it hands to the browser,
+    so a small page next to the dashboard (our own output, like index.html) jumps there from inside the browser."""
+    target = f"{os.path.basename(DASHBOARD)}#{urllib.parse.quote(render.anchor(key), safe=':-_.~')}"
+    page = os.path.join(os.path.dirname(DASHBOARD), "show.html")
+    os.makedirs(os.path.dirname(page), exist_ok=True)
+    with open(page, "w") as fh:
+        fh.write(render.jump_page(target))
+    subprocess.run(["open", page])
+
+
 def sweep() -> None:
     log = open(os.path.join(ROOT, "logs", "monitor.log"), "a")
     subprocess.Popen(["/bin/zsh", os.path.join(ROOT, "run.sh")], stdout=log, stderr=log, start_new_session=True)
@@ -341,6 +380,10 @@ def sweep() -> None:
 if __name__ == "__main__":
     if len(sys.argv) > 2 and sys.argv[1] == "--copy":
         copy(sys.argv[2])
+    elif len(sys.argv) > 2 and sys.argv[1] == "--open":
+        open_session(sys.argv[2])
+    elif len(sys.argv) > 2 and sys.argv[1] == "--show":
+        show(sys.argv[2])
     elif len(sys.argv) > 1 and sys.argv[1] == "--sweep":
         sweep()
     elif len(sys.argv) > 2 and sys.argv[1] == "--advise":

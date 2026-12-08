@@ -11,6 +11,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -34,6 +35,16 @@ CODEX_APPS = {"Codex Desktop": "Codex app", "codex_cli_rs": "Codex CLI", "codex_
               "air-plugin:idea": "Air (IDE)"}
 CLAUDE_APPS = {"cli": "CLI", "sdk-ts": "IDE / SDK", "sdk-cli": "SDK CLI", "claude-desktop": "Claude desktop",
                "claude-vscode": "VS Code"}
+# CLIs that resume a session by id. Junie has no such option, so its sessions get no resume command.
+RESUME = {"factory": "droid --resume", "gemini": "gemini --resume", "cursor": "cursor-agent --resume"}
+
+
+def resume_cmd(cli: str, session_id: str | None, cwd: str | None = None) -> str | None:
+    """`cd <folder> && <cli> <id>`, quoted for the shell, so it runs in the session's folder when pasted or opened."""
+    if not session_id:
+        return None
+    cmd = f"{cli} {shlex.quote(str(session_id))}"
+    return f"cd {shlex.quote(cwd)} && {cmd}" if cwd else cmd
 
 
 def _ts(s) -> float | None:
@@ -250,13 +261,15 @@ def discover_air(window_s: float, timeout: int = 60) -> tuple[list[dict], str | 
             continue
         state = next((st for key, st in AIR_STATE if key in status), "your_turn")
         title = it.get("title") or it.get("name") or it.get("prompt") or it.get("task") or str(tid)
+        url = next((str(it[k]) for k in ("webUrl", "web_url", "url", "link", "htmlUrl", "html_url")
+                    if str(it.get(k) or "").startswith(("https://", "http://"))), None)
         out.append({"kind": "air", "id": str(tid), "name": str(title)[:60], "app": "Air cloud", "facts": {
             "found": True, "title": str(title), "cwd": it.get("repository") or it.get("repo") or it.get("project"),
             "agent_status": status, "process": "cloud", "last_activity_ts": updated,
             "last_user": str(it.get("prompt") or "")[:1200] or None,
             "last_assistant": str(it.get("summary") or it.get("result") or it.get("message") or "")[:1200] or None,
             "pending": [], "pr_links": [], "recent_errors": [],
-            "air_state": state, "resume_cmd": f"aircli cloud status {tid}",
+            "air_state": state, "resume_cmd": resume_cmd("aircli cloud status", tid), "web_url": url,
         }})
     return out, None
 
@@ -313,7 +326,10 @@ def read_file_session(entry: dict, cache=None) -> dict:
         "last_activity_ts": max(m["max_ts"] or 0, mt),
         "agent_status": "busy" if (recent and m["last_role"] == "user") else "idle",
         "process": "unknown", "pending": [], "recent_errors": [], "interrupted": False,
-        "pr_links": [], "resume_cmd": None,
+        "pr_links": [],
+        # Gemini's file names aren't session ids; the id is inside the file.
+        "resume_cmd": resume_cmd(RESUME[kind], m.get("session_id") if kind == "gemini" else entry["id"], m["cwd"])
+                      if kind in RESUME else None,
         "content_limited": kind == "cursor",
     }
 
@@ -340,7 +356,8 @@ def _cursor_messages(path: str, mt: float) -> tuple[dict, float]:
     hist = os.path.join(os.path.dirname(path), "prompt_history.json")
     if os.path.exists(hist):
         try:
-            h = json.load(open(hist))
+            with open(hist) as fh:
+                h = json.load(fh)
             prompts = h if isinstance(h, list) else h.get("prompts") or []
             if prompts:
                 last = prompts[-1]
@@ -382,7 +399,9 @@ def _file_messages(kind: str, path: str) -> dict:
                 msgs.append(("user" if m.get("type") == "user" else "assistant", t, _ts(m.get("timestamp"))))
         root = os.path.join(os.path.dirname(os.path.dirname(path)), ".project_root")
         if os.path.exists(root):
-            cwd = open(root).read().strip()
+            with open(root) as fh:
+                cwd = fh.read().strip()
+        return _summary(msgs, cwd, title) | {"session_id": d.get("sessionId")}
     return _summary(msgs, cwd, title)
 
 

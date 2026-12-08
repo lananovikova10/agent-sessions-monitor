@@ -39,6 +39,7 @@ Optional settings in `sessions.toml`:
 model = "sonnet"          # model for advice
 advice_timeout_s = 300
 live_advice = true        # false: advice only from sweeps, never from the menu bar
+terminal = "iTerm"        # or "Terminal": where the menu's Open runs a resume command
 ```
 
 ## Limits
@@ -64,7 +65,14 @@ Claude Code doesn't record a pending permission prompt anywhere the monitor can 
 
 An airplane icon in the menu bar shows how many sessions are waiting on you. It turns red when one is blocked or asking you something.
 
-- **The menu:** sessions grouped by status. Each has a submenu with what's needed from you, the next steps, its last activity, its app and project, PR links, and "Copy resume command".
+- **The menu:** sessions grouped by status. Clicking a session opens the dashboard at its strip. Each has a submenu with what's needed from you, the next steps, its last activity, its app and project, an **Open** item, PR links, and "Copy resume command".
+- **Open:** one click puts you back in the session (`monitor/launch.py`):
+  - an Air cloud task opens its web page, when the Air CLI reports one;
+  - a Claude Code session that is still running is shown where it runs: the Terminal or iTerm tab that owns it, or the Claude desktop or VS Code app. A second copy is never started; if its window can't be found, a notification says where it runs;
+  - any other session opens a new iTerm window (Terminal when iTerm isn't installed) that changes to its folder and runs its resume command. Set `terminal = "Terminal"` or `"iTerm"` under `[monitor]` in `sessions.toml` to choose.
+  - Resume commands: Claude Code `claude --resume`, Codex `codex resume`, Factory `droid --resume`, Gemini `gemini --resume`, Cursor `cursor-agent --resume`. Junie's CLI has no resume option, so Junie sessions have none. Each command starts with `cd` into the session's folder.
+  - The first Open asks macOS to let SwiftBar control Terminal or iTerm. Open only opens windows and selects tabs; it never types into a running session.
+  - The dashboard links Air tasks to their web page and shows every resume command with a Copy button; a browser page can't open a terminal itself.
 - **Snooze, done, mute:** a session that needs you can be snoozed (for 1 hour, until 09:00 tomorrow, or until it changes) or marked **Done** (hidden until there is new activity) from its submenu. **Mute automation** stops flagging every session with that name, so every run of a recurring automation, until you undo it. Dismissed sessions don't count as needing you, on the menu or the page; they wait in a "Dismissed" group at the bottom of the menu, with "Bring back". "Until it changes" and "Done" end when the session's facts change: a new message, a new state or a new pending tool. They're stored only in `state/dismissed.json`; no session is touched. The dashboard shows them in Bay 2 with their dismissal, but can't dismiss them itself yet.
 - **Dormant sessions** (untouched for 2 days) never count as needing you, whatever the advice says.
 - **Bottom of the menu:** open the dashboard, run a full sweep with advice now, or refresh.
