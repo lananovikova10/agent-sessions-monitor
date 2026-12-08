@@ -192,6 +192,74 @@ class ClaudeTranscript(unittest.TestCase):
         self.assertEqual(facts["last_reply_ts"], NOW - 150)  # the tool-call-only line can't answer a prompt
         self.assertEqual(facts["pr_links"][0]["number"], 7)
 
+    def test_rename_beats_ai_title(self):
+        lines = [{"type": "ai-title", "aiTitle": "Demo task"}, {"type": "custom-title", "customTitle": "Login fix"},
+                 {"type": "ai-title", "aiTitle": "Later AI title"}]
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        try:
+            facts = collect._parse_claude_transcript(fh.name)
+        finally:
+            os.unlink(fh.name)
+        self.assertEqual((facts["custom_title"], facts["title"]), ("Login fix", "Later AI title"))
+
+
+class DisplayName(unittest.TestCase):
+    def test_title_beats_registry_name(self):
+        s = {"kind": "claude", "name": "demo-project-6d", "title": "Add dark mode to settings", "session_id": "6d0a"}
+        self.assertEqual(collect._display_name(s, {"name": "demo-project-6d"}), "Add dark mode to settings")
+
+    def test_registry_name_without_title(self):
+        s = {"kind": "claude", "name": "demo-project-6d", "title": None, "session_id": "6d0a"}
+        self.assertEqual(collect._display_name(s, {}), "demo-project-6d")
+
+    def test_project_and_id_as_last_resort(self):
+        s = {"kind": "claude", "name": "6d0a1234", "session_id": "6d0a1234", "cwd": "/tmp/demo-project"}
+        self.assertEqual(collect._display_name(s, {}), "demo-project-6d0a")
+
+    def test_long_title_is_clipped(self):
+        s = {"kind": "codex", "title": "Fix the login bug   in the\nsign-in form and add tests for it", "session_id": "x"}
+        name = collect._display_name(s, {})
+        self.assertEqual(len(name), 40)
+        self.assertTrue(name.startswith("Fix the login bug in the sign-in form"))
+
+    def test_desktop_title_beats_ai_title_and_registry_name(self):
+        with tempfile.TemporaryDirectory() as home:
+            old = collect.CLAUDE_DIR
+            collect.CLAUDE_DIR = home
+            try:
+                proj = os.path.join(home, "projects", "-tmp-demo-project")
+                os.makedirs(proj)
+                with open(os.path.join(proj, "s1.jsonl"), "w") as fh:
+                    fh.write(json.dumps({"type": "ai-title", "aiTitle": "Demo task"}) + "\n")
+                registry = [{"sessionId": "s1", "name": "demo-project-s1", "cwd": "/tmp/demo-project", "pid": 0}]
+                s = collect.collect_claude({"id": "s1", "name": "demo-project-s1", "title": "Fix login bug"}, registry)
+                self.assertEqual(s["title"], "Fix login bug")
+                s = collect.collect_claude({"id": "s1", "name": "demo-project-s1"}, registry)
+                self.assertEqual(s["title"], "Demo task")
+                self.assertEqual(collect._display_name(s, {"name": "demo-project-s1"}), "Demo task")
+            finally:
+                collect.CLAUDE_DIR = old
+
+
+class WaitingSince(unittest.TestCase):
+    def test_your_turn_counts_from_the_agents_last_message(self):
+        s = session(state="your_turn", last_assistant_ts=NOW - 7800, last_activity_ts=NOW - 60)  # /cost ran after
+        self.assertEqual(collect.waiting_since(s), NOW - 7800)
+
+    def test_falls_back_to_last_activity(self):
+        self.assertEqual(collect.waiting_since(session(state="question")), NOW - 60)
+
+    def test_blocked_uses_a_newer_permission_event(self):
+        s = session(state="blocked", last_activity_ts=NOW - 300, hook_events={"permission": {"ts": NOW - 200}})
+        self.assertEqual(collect.waiting_since(s), NOW - 200)
+        s = session(state="blocked", last_activity_ts=NOW - 300, hook_events={"permission": {"ts": NOW - 900}})
+        self.assertEqual(collect.waiting_since(s), NOW - 300)
+
+    def test_none_when_not_waiting_on_you(self):
+        for state in ("working", "dormant", "ended", "not_found"):
+            self.assertIsNone(collect.waiting_since(session(state=state, last_assistant_ts=NOW - 60)))
+
 
 class Clip(unittest.TestCase):
     def test_clip_and_tail_clip(self):

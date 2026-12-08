@@ -48,6 +48,23 @@ class DueForAdvice(unittest.TestCase):
         self.assertEqual(len(menubar.due_for_advice(sessions, {}, {}, NOW)), menubar.ADVICE_BATCH)
 
 
+class GroupOrder(unittest.TestCase):
+    def test_longest_waiting_first_then_recent_activity(self):
+        a = live("a", "your_turn", "f1") | {"waiting_since": NOW - 600}
+        b = live("b", "your_turn", "f2") | {"waiting_since": NOW - 7800}
+        c = live("c", "your_turn", "f3", idle_s=60) | {"waiting_since": NOW - 60, "dismissed": {"label": "Snoozed"}}
+        d = live("d", "your_turn", "f4", idle_s=30) | {"waiting_since": NOW - 30, "dismissed": {"label": "Done"}}
+        group = sorted([a, b, c, d], key=lambda s: menubar.group_order(s, {}))
+        self.assertEqual([s["key"] for s in group], ["b", "a", "d", "c"])
+
+    def test_menu_shows_how_long_it_waited(self):
+        s = live("Fix login bug", "your_turn", "f1") | {"waiting_since": time.time() - 7800}
+        with mock.patch.object(menubar, "snapshot", lambda: ([s], {}, {})), \
+                mock.patch.object(menubar, "write_page", lambda *a: None), \
+                mock.patch.object(menubar, "request_advice", lambda *a: []):
+            self.assertIn("Fix login bug  ·  waiting 2 h 10 min", menubar.menu())
+
+
 class LiveTick(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()

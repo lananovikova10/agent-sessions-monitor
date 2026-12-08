@@ -244,6 +244,12 @@ def set_dismissal(how: str, key: str, fingerprint: str | None = None) -> None:
     write_page(sessions, advice, latest, now)
 
 
+def group_order(s: dict, a: dict) -> tuple:
+    """Within a state group: sessions that need you first, longest waiting first; then most recent activity."""
+    since = s.get("waiting_since") if render.needs_you(s, a) else None
+    return (0, since, 0) if since else (1, 0, -(s.get("last_activity_ts") or 0))
+
+
 def menu() -> str:
     now = time.time()
     try:
@@ -280,14 +286,16 @@ def menu() -> str:
     for s in sessions:  # snoozed, done and muted sessions wait in their own group at the bottom
         by_state.setdefault("dismissed" if s.get("dismissed") else s["state"], []).append(s)
     for state in sorted(by_state, key=lambda k: collect.STATE_ORDER.get(k, 99)):
-        group = sorted(by_state[state], key=lambda s: -(s.get("last_activity_ts") or 0))
+        group = sorted(by_state[state], key=lambda s: group_order(s, advice.get(s["key"], {})))
         label = "Dismissed" if state == "dismissed" else render.STATE_LABEL.get(state, (state,))[0]
         out.append(line(f"{label.upper()} · {len(group)}", size=11, color="gray"))
         for s in group:
             a = advice.get(s["key"], {})
             fresh = a.get("fingerprint") == s.get("fingerprint")
             mine = render.needs_you(s, a)
-            title = f"{s['name']}  ·  {ago(s.get('last_activity_ts'), now)}" + ("  · NEW" if s.get("is_new") else "")
+            since = s.get("waiting_since") if mine else None
+            when = f"waiting {render.fmt_wait(now - since)}" if since else ago(s.get("last_activity_ts"), now)
+            title = f"{s['name']}  ·  {when}" + ("  · NEW" if s.get("is_new") else "")
             out.append(line(title, sfimage=SYMBOL.get(s["state"], "circle"), color=COLOR.get(s["state"]) if mine else None,
                             href=f"file://{DASHBOARD}", tooltip=clean(a.get("headline") or s.get("reason") or "")))
             if s.get("dismissed"):

@@ -177,6 +177,9 @@ def _claude_step(st: dict, line: str) -> None:
     if typ == "ai-title":
         st["title"] = d.get("aiTitle") or st.get("title")
         return
+    if typ == "custom-title":  # /rename
+        st["custom_title"] = d.get("customTitle") or st.get("custom_title")
+        return
     if typ == "pr-link":
         url = d.get("prUrl")
         if url:
@@ -239,7 +242,7 @@ def _parse_claude_transcript(path: str, cache=None) -> dict:
     """Facts from a Claude Code transcript. With a FactCache, only the lines appended since last time are read."""
     st = factcache.fold(path, "claude", _claude_step, cache)
     return {
-        "title": st.get("title"),
+        "title": st.get("title"), "custom_title": st.get("custom_title"),
         "last_user": st.get("last_user"), "last_user_ts": st.get("last_user_ts"),
         "last_assistant": st.get("last_assistant"), "last_assistant_ts": st.get("last_assistant_ts"),
         "last_activity_ts": st.get("last_activity_ts"),
@@ -266,6 +269,8 @@ def collect_claude(entry: dict, registry: list[dict], cache=None) -> dict:
     facts = _parse_claude_transcript(path, cache) if path else {}
     transcript_cwd = facts.pop("transcript_cwd", None)
     cwd = cwd or transcript_cwd
+    # Your own name (/rename) first, then the desktop app's title, then the AI title.
+    facts["title"] = facts.pop("custom_title", None) or entry.get("title") or facts.get("title")
     alive = bool(meta) and _pid_alive(meta.get("pid"))
     return {
         "kind": "claude",
@@ -484,9 +489,31 @@ def fingerprint(s: dict) -> str:
     return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
+WAITING_STATES = ("blocked", "question", "ready", "stalled", "your_turn")
+
+
+def waiting_since(s: dict) -> float | None:
+    """When the session started waiting on you, for states that do; else None.
+
+    Blocked or stalled: since the session went quiet (a permission hook's time when there is one).
+    Otherwise since the agent's last message, so a /cost or /compact you ran afterwards doesn't reset it.
+    """
+    state = s.get("state")
+    if state not in WAITING_STATES:
+        return None
+    if state == "blocked":
+        hook = [e.get("ts") or 0 for k, e in (s.get("hook_events") or {}).items() if k in ("permission", "asking")]
+        quiet = s.get("last_activity_ts") or 0
+        return max([t for t in hook if t >= quiet] or [quiet]) or None
+    if state == "stalled":
+        return s.get("last_activity_ts") or None
+    return s.get("last_assistant_ts") or s.get("last_activity_ts") or None
+
+
 def _display_name(s: dict, e: dict) -> str:
-    """Short callsign: registry name, else desktop/thread title, else AI title, else project + id."""
-    for cand in (s.get("name") if s.get("name") != s.get("session_id") else None, e.get("name"), s.get("title")):
+    """Short callsign: the session's title (your /rename, desktop, thread or AI title), else its registry or
+    entry name, else project + id."""
+    for cand in (s.get("title"), s.get("name") if s.get("name") != s.get("session_id") else None, e.get("name")):
         if cand:
             cand = re.sub(r"\s+", " ", str(cand)).strip()
             return cand if len(cand) <= 40 else cand[:39].rstrip() + "…"
@@ -530,6 +557,7 @@ def collect(entries: list[dict], exclude_prompts: list[str] | None = None, cache
             s = {"kind": kind, "key": f"{kind}:{e.get('id') or e.get('name')}", "name": e.get("name") or e.get("id"),
                  "found": False, "error": repr(exc), "app": e.get("app") or kind}
         s["state"], s["reason"] = classify(s, now)
+        s["waiting_since"] = waiting_since(s)
         s["fingerprint"] = fingerprint(s)
         for k in ("last_user", "last_assistant"):
             s[k] = (_tail_clip if k == "last_assistant" else _clip)(s.get(k))
