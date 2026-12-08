@@ -77,6 +77,8 @@ def outdated(s: dict, a: dict) -> bool:
 
 def urgency(s: dict, a: dict) -> str:
     """The advice's urgency while it matches the session; otherwise one from the state rules."""
+    if s.get("dismissed") or s["state"] == "dormant":
+        return "later"
     if a and not outdated(s, a) and a.get("urgency"):
         return a["urgency"]
     if s["state"] in ("blocked", "question"):
@@ -114,7 +116,7 @@ def _strip(s: dict, a: dict) -> str:
     <div class="route" title="{e(s.get('cwd') or '')}">{e(project)}</div>
   </div>
   <div class="c-main">
-    <div class="phase">{_label(state)}</div>
+    <div class="phase">{_label(state)}{f'<span class="dismissed">{e(s["dismissed"].get("label") or "")}</span>' if s.get('dismissed') else ''}</div>
     <p class="headline">{_inline(headline)}{stale}</p>
     {f'<p class="needed"><span class="lbl">Needed from you</span> {_inline(needed)}</p>' if needed.strip() and needed.strip().lower() != 'nothing' else ''}
     {instr}
@@ -146,8 +148,9 @@ RULE_NEEDS_YOU = ("blocked", "question", "ready", "your_turn", "stalled")
 
 
 def needs_you(s: dict, a: dict) -> bool:
-    """AI verdict when the advice matches the session's current facts; otherwise the state rules."""
-    if s["state"] in ("ended", "not_found"):
+    """AI verdict when the advice matches the session's current facts; otherwise the state rules.
+    Never for sessions you dismissed (snoozed, done, muted; see dismiss.py) or that are dormant, ended or unreadable."""
+    if s.get("dismissed") or s["state"] in ("dormant", "ended", "not_found"):
         return False
     if a and a.get("fingerprint") == s.get("fingerprint") and a.get("needs_you") is not None:
         return bool(a["needs_you"])
@@ -330,6 +333,8 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 .needed {{ margin: 0; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }}
 .needed .lbl {{ color: var(--c); filter: brightness(.8); }}
 .stale {{ margin-left: 8px; font: 11px var(--font-mono); color: #8a5a00; }}
+.phase .dismissed {{ font-weight: 400; letter-spacing: .06em; color: var(--paper-muted); border: 1px solid var(--paper-rule);
+  border-radius: 2px; padding: 0 5px; }}
 .instr {{ margin: 0; padding-left: 0; list-style: none; counter-reset: i; display: grid; gap: 3px; max-width: 80ch; }}
 .instr li {{ counter-increment: i; display: grid; grid-template-columns: 26px minmax(0, 1fr); }}
 .instr li::before {{ content: counter(i, decimal-leading-zero); font: 700 11px/1.9 var(--font-mono); color: var(--paper-muted); }}
@@ -415,7 +420,8 @@ footer code {{ background: var(--panel); }}
   </section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
     comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
-    This page reloads every {refresh_text}. Pin, exclude or change sources in <code>sessions.toml</code>.</footer>
+    This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
+    exclude or change sources in <code>sessions.toml</code>.</footer>
 </main>
 <script>
 (function () {{
