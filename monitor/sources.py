@@ -115,7 +115,7 @@ def discover_claude(window_s: float, exclude_cwd: list[str], include_headless: b
         if not sid or not alive or _match_any(r.get("cwd"), exclude_cwd):
             continue
         seen.add(sid)
-        out.append({"kind": "claude", "id": sid, "name": r.get("name"),
+        out.append({"kind": "claude", "id": sid, "name": r.get("name"), "title": desktop.get(sid, {}).get("title"),
                     "app": CLAUDE_APPS.get(r.get("entrypoint"), r.get("entrypoint") or "Claude Code")})
     for path in glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", "*.jsonl")):
         sid = os.path.basename(path)[:-6]
@@ -135,7 +135,7 @@ def discover_claude(window_s: float, exclude_cwd: list[str], include_headless: b
         if entrypoint == "sdk-cli" and not include_headless:
             continue  # finished `claude -p` / SDK run: nobody waits on it
         seen.add(sid)
-        out.append({"kind": "claude", "id": sid, "name": meta.get("title"), "path": path,
+        out.append({"kind": "claude", "id": sid, "name": meta.get("title"), "title": meta.get("title"), "path": path,
                     "app": "Claude desktop" if meta else "Claude Code"})
     return out
 

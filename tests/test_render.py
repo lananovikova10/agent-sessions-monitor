@@ -1,4 +1,7 @@
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -42,7 +45,7 @@ class Render(unittest.TestCase):
     def test_reloads_every_minute(self):
         page = self.render([])
         self.assertIn('<meta http-equiv="refresh" content="60">', page)
-        self.assertIn("This page reloads every minute.", page)
+        self.assertIn("This page reloads every minute;", page)
 
     def test_advice_older_than_latest_activity_is_marked(self):
         advice = {"a": {"fingerprint": "old", "needs_you": True, "urgency": "now", "headline": "Answer the demo question",
@@ -73,6 +76,64 @@ class Render(unittest.TestCase):
         live = time.strftime("%H:%M", time.localtime(1_800_000_000))
         self.assertIn(f"States <b>{live}</b>", page)
         self.assertIn("Advice sweep <b>never</b>", page)
+
+
+    def test_waiting_on_you_shown_longest_first(self):
+        live = 1_800_000_000
+        sessions = [strip("recent", "your_turn", waiting_since=live - 600),
+                    strip("oldest", "your_turn", waiting_since=live - 7800),
+                    strip("asking", "question", waiting_since=live - 60),
+                    strip("busy", "working")]
+        page = self.render(sessions)
+        order = [page.index(f'id="strip-{k}"') for k in ("asking", "oldest", "recent", "busy")]
+        self.assertEqual(order, sorted(order))  # urgency first, then the longest wait
+        self.assertIn("Waiting on you", page)
+        self.assertIn(f'data-since="{live - 7800}"', page)
+        self.assertIn(">2 h 10 min</time>", page)
+        self.assertEqual(page.count("Waiting on you</span>"), 3)  # not on the working strip
+
+    def test_no_wait_outside_the_needs_you_bay(self):
+        page = self.render([strip("a", "your_turn", waiting_since=1_799_999_000, dismissed={"label": "Snoozed"})])
+        self.assertNotIn("Waiting on you</span>", page)
+
+    def test_title_above_project_and_filters(self):
+        page = self.render([strip("a", "question", name="Fix login bug", app="Codex", cwd="/tmp/demo-project"),
+                            strip("b", "working", cwd="/tmp/other-demo")])
+        self.assertLess(page.index("Fix login bug"), page.index('title="/tmp/demo-project">demo-project</div>'))
+        self.assertIn('data-app="Codex"', page)
+        self.assertIn('data-dim="project" data-val="demo-project"', page)
+        self.assertIn('data-dim="state" data-val="question" aria-pressed="false">Calling you</button>', page)
+        self.assertIn('id="q"', page)
+        self.assertIn("Group by project", page)
+
+    def test_filter_rows_need_two_values(self):
+        page = self.render([strip("a", "question"), strip("b", "question")])
+        self.assertNotIn('data-dim="app"', page)
+        self.assertNotIn('data-dim="state"', page)
+        self.assertIn('id="q"', page)  # search still works
+        self.assertNotIn('id="q"', self.render([]))
+
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_page_script_is_valid_javascript(self):
+        page = self.render([strip("a", "question", waiting_since=1_799_999_000, app="Codex"), strip("b", "working")])
+        script = re.search(r"<script>(.*)</script>", page, re.S).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "page.js")
+            with open(path, "w") as fh:
+                fh.write(script)
+            res = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class FmtWait(unittest.TestCase):
+    def test_wording(self):
+        self.assertEqual(render.fmt_wait(20), "under 1 min")
+        self.assertEqual(render.fmt_wait(45 * 60), "45 min")
+        self.assertEqual(render.fmt_wait(2 * 3600), "2 h")
+        self.assertEqual(render.fmt_wait(2 * 3600 + 10 * 60 + 59), "2 h 10 min")
+        self.assertEqual(render.fmt_wait(3 * 86400 + 4 * 3600), "3 days 4 h")
+        self.assertEqual(render.fmt_wait(-5), "under 1 min")
 
 
 class Urgency(unittest.TestCase):

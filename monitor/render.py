@@ -45,6 +45,29 @@ def _rel(ts: float | None) -> str:
            f'{time.strftime("%d %b %H:%M", time.localtime(ts))}</time>'
 
 
+def fmt_wait(seconds: float) -> str:
+    """How long something has waited: "45 min", "2 h 10 min", "3 days 4 h"."""
+    m = max(0, int(seconds // 60))
+    if m < 1:
+        return "under 1 min"
+    if m < 60:
+        return f"{m} min"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h} h" + (f" {m} min" if m else "")
+    d, h = divmod(h, 24)
+    return f"{d} days" + (f" {h} h" if h else "")
+
+
+def _waited(ts: float, now: float) -> str:
+    return f'<time data-since="{int(ts)}" title="since {time.strftime("%a %d %b %H:%M", time.localtime(ts))}">' \
+           f'{fmt_wait(now - ts)}</time>'
+
+
+def project_of(s: dict) -> str:
+    return os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
+
+
 def _inline(text: str) -> str:
     """Escape, then render `code` spans and bare links."""
     out = e(text)
@@ -86,10 +109,16 @@ def urgency(s: dict, a: dict) -> str:
     return "soon" if needs_you(s, a) else "later"
 
 
-def _strip(s: dict, a: dict) -> str:
+def _strip(s: dict, a: dict, now: float, waiting: bool = False) -> str:
+    """One strip. waiting: it's in the "needs you" bay, so it shows how long it has waited on you."""
     state = s["state"]
     steps = a.get("next_steps") or []
-    project = os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
+    project = project_of(s)
+    since = s.get("waiting_since") if waiting else None
+    wait = f'<div class="wait"><span class="lbl">Waiting on you</span><span class="val">{_waited(since, now)}</span></div>' \
+        if since else ""
+    title = str(s.get("title") or "")
+    full = f' title="{e(title)}"' if title and title != s.get("name") else ""
     old = outdated(s, a)
     urgency_ = urgency(s, a).upper()
     prs = "".join(
@@ -108,12 +137,13 @@ def _strip(s: dict, a: dict) -> str:
         headline, needed = a.get("headline") or s.get("reason") or "", a.get("needed_from_you") or ""
     instr = ('<ol class="instr">' + "".join(f"<li><span>{_inline(x)}</span></li>" for x in steps) + "</ol>") if steps else ""
     return f"""
-<article class="strip s-{state}" id="strip-{e(s['key'])}">
+<article class="strip s-{state}" id="strip-{e(s['key'])}" data-app="{e(str(s.get('app') or s['kind']))}"
+  data-project="{e(project)}" data-state="{e(state)}">
   <div class="c-call">
-    <div class="callsign">{e(str(s.get('name')))}{'<span class="new">New</span>' if s.get('is_new') else ''}</div>
+    <div class="callsign"{full}>{e(str(s.get('name')))}{'<span class="new">New</span>' if s.get('is_new') else ''}</div>
+    <div class="route" title="{e(s.get('cwd') or '')}">{e(project)}</div>
     <div class="type"><span>{TYPE_CODE.get(s['kind'], s['kind'].upper()[:4])}</span><span>SQ {_squawk(s)}</span></div>
     <div class="app">{e(str(s.get('app') or ''))}{' · pinned' if s.get('pinned') else ''}</div>
-    <div class="route" title="{e(s.get('cwd') or '')}">{e(project)}</div>
   </div>
   <div class="c-main">
     <div class="phase">{_label(state)}{f'<span class="dismissed">{e(s["dismissed"].get("label") or "")}</span>' if s.get('dismissed') else ''}</div>
@@ -123,6 +153,7 @@ def _strip(s: dict, a: dict) -> str:
     {f'<div class="prs">{prs}</div>' if prs else ''}
   </div>
   <div class="c-time">
+    {wait}
     <div><span class="lbl">Last contact</span><span class="val">{_rel(s.get('last_activity_ts'))}</span></div>
     <div><span class="lbl">Priority</span><span class="val prio p-{e(urgency_.lower())}">{e(urgency_)}</span></div>
   </div>
@@ -168,6 +199,28 @@ def next_check(now: float, hours: range, weekdays: set[int]) -> float:
     return now
 
 
+def _filters(sessions: list[dict]) -> str:
+    """Filter chips (app, project, state), search and group-by-project. They only show or hide strips in the
+    browser; the choice is kept in the tab's sessionStorage across reloads."""
+    if not sessions:
+        return ""
+    dims = [("app", "App", sorted({str(s.get("app") or s["kind"]) for s in sessions}), {}),
+            ("project", "Project", sorted({project_of(s) for s in sessions}, key=str.lower), {}),
+            ("state", "State", [k for k in STATE_LABEL if any(s["state"] == k for s in sessions)],
+             {k: v[1] for k, v in STATE_LABEL.items()})]
+    rows = "".join(
+        f'<div class="chips"><span class="lbl">{label}</span>' + "".join(
+            f'<button type="button" class="chip" data-dim="{dim}" data-val="{e(v)}" aria-pressed="false">'
+            f'{e(names.get(v, v))}</button>' for v in values) + '</div>'
+        for dim, label, values, names in dims if len(values) > 1)
+    return f"""<section class="filters" aria-label="Filter strips">
+    {rows}
+    <div class="chips"><input type="search" id="q" placeholder="Search strips  ( / )" aria-label="Search strips" autocomplete="off">
+      <button type="button" class="chip" id="group" aria-pressed="false">Group by project</button>
+      <button type="button" class="chip clear" id="clear" hidden>Clear filters</button></div>
+  </section>"""
+
+
 def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | None = None, notices: list[str] | None = None,
            checked_at: float | None = None, next_at: float | None = None, live_at: float | None = None,
            refresh_s: int = 60) -> None:
@@ -178,7 +231,9 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     for s in sessions:
         a = advice.get(s["key"], {})
         (needs if needs_you(s, a) else rest).append((s, a))
-    needs.sort(key=lambda p: (URGENCY_RANK.get(urgency(*p), 3), -(p[0].get("last_activity_ts") or 0)))
+    # Within each urgency level, the session that has waited on you longest first.
+    needs.sort(key=lambda p: (URGENCY_RANK.get(urgency(*p), 3), p[0].get("waiting_since") or float("inf"),
+                              -(p[0].get("last_activity_ts") or 0)))
 
     counts: dict[str, int] = {}
     for s in sessions:
@@ -199,9 +254,9 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     err_html = "".join(f'<div class="notam"><b>NOTAM</b> {_inline(m)}</div>' for m in msgs)
     new_n = sum(1 for s in sessions if s.get("is_new"))
     apps = sorted({str(s.get("app")) for s in sessions if s.get("app")})
-    needs_html = "".join(_strip(s, a) for s, a in needs) or \
+    needs_html = "".join(_strip(s, a, live_at, waiting=True) for s, a in needs) or \
         '<p class="empty">Bay clear. Nothing is waiting on your clearance.</p>'
-    rest_html = "".join(_strip(s, a) for s, a in rest) or '<p class="empty">No other traffic.</p>'
+    rest_html = "".join(_strip(s, a, live_at) for s, a in rest) or '<p class="empty">No other traffic.</p>'
 
     page = TEMPLATE.format(
         title=(f"({len(needs)}) " if needs else "") + "Agent Flight Control Center",
@@ -219,6 +274,7 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
         new_line=(f' · <span class="new-n">{new_n} new on frequency</span>' if new_n else ''),
         apps=e(", ".join(apps)) or "none",
         board_rows=board_rows,
+        filters=_filters(sessions),
         notam=err_html,
         needs=needs_html,
         needs_n=len(needs),
@@ -362,6 +418,23 @@ button.copy {{ font: 700 11px var(--font-mono); letter-spacing: .08em; text-tran
 button.copy:hover {{ background: rgba(0,0,0,.06); }}
 :focus-visible {{ outline: 2px solid var(--your_turn); outline-offset: 2px; }}
 
+.c-time .wait .val {{ color: #8a3b00; }}
+
+/* filters */
+.filters {{ display: grid; gap: 8px; background: var(--panel); border: 1px solid var(--bezel); border-radius: 6px; padding: 10px 14px; }}
+.chips {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }}
+.chips > .lbl {{ min-width: 64px; }}
+.chip {{ font: 12px var(--font-mono); color: var(--ink); background: transparent; border: 1px solid var(--bezel);
+  border-radius: 12px; padding: 2px 10px; cursor: pointer; }}
+.chip:hover {{ border-color: var(--muted); }}
+.chip[aria-pressed="true"] {{ background: var(--flap-ink); color: var(--flap-bg); border-color: var(--flap-ink); font-weight: 700; }}
+.chip.clear {{ color: var(--muted); }}
+#q {{ font: 13px var(--font-mono); color: var(--ink); background: var(--flap-bg); border: 1px solid var(--bezel);
+  border-radius: 4px; padding: 4px 8px; width: min(320px, 100%); }}
+.strip[hidden], .group-head[hidden] {{ display: none; }}
+.group-head {{ margin: 6px 2px 0; font: 700 11px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }}
+.group-head:first-child {{ margin-top: 0; }}
+
 .bay.other .strip {{ filter: saturate(.75); }}
 .bay.other .strip.s-dormant, .bay.other .strip.s-ended, .bay.other .strip.s-not_found {{ opacity: .82; }}
 footer {{ color: var(--muted); font: 12px var(--font-mono); }}
@@ -410,17 +483,18 @@ footer code {{ background: var(--panel); }}
       <canvas id="radar" width="560" height="560" aria-label="Radar scope: sessions plotted by state, those needing you nearest the centre"></canvas>
     </div>
   </section>
+  {filters}
   <section class="bay">
-    <div class="bay-head"><h2>Bay 1 · Awaiting your clearance</h2><span class="lbl">{needs_n} strips · most urgent first</span></div>
+    <div class="bay-head"><h2>Bay 1 · Awaiting your clearance</h2><span class="lbl"><span class="count">{needs_n}</span> strips · most urgent first, then longest waiting</span></div>
     <div class="rack">{needs}</div>
   </section>
   <section class="bay other">
-    <div class="bay-head"><h2>Bay 2 · Other traffic</h2><span class="lbl">{rest_n} strips</span></div>
+    <div class="bay-head"><h2>Bay 2 · Other traffic</h2><span class="lbl"><span class="count">{rest_n}</span> strips</span></div>
     <div class="rack">{rest}</div>
   </section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
     comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
-    This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
+    This page reloads every {refresh_text}; filters and search (press <code>/</code>) stay. Snooze, mark done or mute a session from its menu bar submenu. Pin,
     exclude or change sources in <code>sessions.toml</code>.</footer>
 </main>
 <script>
@@ -439,7 +513,18 @@ footer code {{ background: var(--panel); }}
     var h = Math.round(m / 60); if (h < 48) return h + " h ago";
     return Math.round(h / 24) + " days ago";
   }}
-  function tick() {{ document.querySelectorAll("time[data-ts]").forEach(function (t) {{ t.textContent = ago(+t.dataset.ts); }}); }}
+  function waited(ts) {{  // same wording as render.fmt_wait
+    var m = Math.floor((Date.now() / 1000 - ts) / 60);
+    if (m < 1) return "under 1 min"; if (m < 60) return m + " min";
+    var h = Math.floor(m / 60); m = m % 60;
+    if (h < 48) return h + " h" + (m ? " " + m + " min" : "");
+    var d = Math.floor(h / 24); h = h % 24;
+    return d + " days" + (h ? " " + h + " h" : "");
+  }}
+  function tick() {{
+    document.querySelectorAll("time[data-ts]").forEach(function (t) {{ t.textContent = ago(+t.dataset.ts); }});
+    document.querySelectorAll("time[data-since]").forEach(function (t) {{ t.textContent = waited(+t.dataset.since); }});
+  }}
   tick(); setInterval(tick, 30000);
 
   // radar scope
@@ -501,6 +586,73 @@ footer code {{ background: var(--panel); }}
     var open = [].slice.call(document.querySelectorAll("details[open]")).map(function (d) {{ return d.dataset.key; }});
     try {{ sessionStorage.setItem(KEY, JSON.stringify(open)); }} catch (e) {{}}
   }}, true);
+
+  // filters: chips (any of a row, all rows), search, group by project. Only show, hide or reorder strips.
+  var q = document.getElementById("q");
+  if (q) {{
+    var FKEY = "afcc-filter", DIMS = ["app", "project", "state"];
+    var F = {{ app: [], project: [], state: [], q: "", group: false }};
+    try {{ F = Object.assign(F, JSON.parse(sessionStorage.getItem(FKEY) || "{{}}")); }} catch (e) {{}}
+    if (typeof F.q !== "string") F.q = "";
+    F.group = F.group === true;
+    DIMS.forEach(function (d) {{  // drop choices whose chip is gone, so nothing stays hidden by an invisible filter
+      F[d] = (F[d] || []).filter(function (v) {{
+        return [].some.call(document.querySelectorAll('.chip[data-dim="' + d + '"]'), function (c) {{ return c.dataset.val === v; }}); }});
+    }});
+    var grp = document.getElementById("group"), clr = document.getElementById("clear");
+    var racks = [].slice.call(document.querySelectorAll(".rack"));
+    racks.forEach(function (r) {{ [].forEach.call(r.querySelectorAll(".strip"), function (s, i) {{ s.dataset.order = i; }}); }});
+    function apply() {{
+      var needle = F.q.trim().toLowerCase();
+      var active = !!needle || DIMS.some(function (d) {{ return F[d].length; }});
+      if (q.value !== F.q) q.value = F.q;
+      grp.setAttribute("aria-pressed", String(F.group)); clr.hidden = !active;
+      document.querySelectorAll(".chip[data-dim]").forEach(function (c) {{
+        c.setAttribute("aria-pressed", String(F[c.dataset.dim].indexOf(c.dataset.val) >= 0)); }});
+      racks.forEach(function (r) {{
+        var strips = [].slice.call(r.querySelectorAll(".strip")), shown = 0, last = null;
+        strips.sort(function (a, b) {{
+          return (F.group ? a.dataset.project.localeCompare(b.dataset.project) : 0) || a.dataset.order - b.dataset.order; }});
+        r.querySelectorAll(".group-head, .empty.filtered").forEach(function (h) {{ h.remove(); }});
+        strips.forEach(function (s) {{
+          var text = (s.querySelector(".c-call").textContent + " " + s.querySelector(".c-main").textContent).toLowerCase();
+          var ok = DIMS.every(function (d) {{ return !F[d].length || F[d].indexOf(s.dataset[d]) >= 0; }})
+            && (!needle || text.indexOf(needle) >= 0);
+          s.hidden = !ok;
+          if (ok) shown++;
+          if (ok && F.group && s.dataset.project !== last) {{
+            var h = document.createElement("h3"); h.className = "group-head"; h.textContent = s.dataset.project;
+            r.appendChild(h); last = s.dataset.project;
+          }}
+          r.appendChild(s);
+        }});
+        if (strips.length && !shown) {{
+          var p = document.createElement("p"); p.className = "empty filtered"; p.textContent = "No strips match the filter.";
+          r.appendChild(p);
+        }}
+        var n = r.parentNode.querySelector(".count");
+        if (n) n.textContent = active ? shown + " of " + strips.length : String(strips.length);
+      }});
+      try {{ sessionStorage.setItem(FKEY, JSON.stringify(F)); }} catch (e) {{}}
+    }}
+    document.addEventListener("click", function (ev) {{
+      var c = ev.target.closest(".chip"); if (!c) return;
+      if (c === grp) F.group = !F.group;
+      else if (c === clr) {{ DIMS.forEach(function (d) {{ F[d] = []; }}); F.q = ""; }}
+      else {{
+        var list = F[c.dataset.dim], i = list.indexOf(c.dataset.val);
+        if (i >= 0) list.splice(i, 1); else list.push(c.dataset.val);
+      }}
+      apply();
+    }});
+    q.addEventListener("input", function () {{ F.q = q.value; apply(); }});
+    q.addEventListener("keydown", function (ev) {{ if (ev.key === "Escape") {{ F.q = ""; apply(); q.blur(); }} }});
+    document.addEventListener("keydown", function (ev) {{
+      var t = ev.target, typing = t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+      if (ev.key === "/" && !typing && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {{ ev.preventDefault(); q.focus(); q.select(); }}
+    }});
+    apply();
+  }}
 
   document.addEventListener("click", function (ev) {{
     var b = ev.target.closest("button.copy"); if (!b) return;

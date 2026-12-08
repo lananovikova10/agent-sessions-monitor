@@ -9,6 +9,9 @@ Read-only: it never types into or changes a session.
 ## Use
 
 - **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every minute, and the tab title shows how many sessions need you.
+  - Each strip leads with the session's title (your `/rename`, the desktop app's title, the thread title or the AI title), with its project underneath. Only sessions without any title fall back to a project-and-id name.
+  - Sessions that need you show **Waiting on you** (how long since the agent's last message, or since it went quiet when blocked or stalled) and are sorted by urgency, then longest wait. The menu bar uses the same order.
+  - Filter by app, project or state with the chips, search with `/`, or group strips by project. Filters only hide strips in that browser tab and stay across reloads.
   - While the menu bar plugin (below) runs, the page is re-rendered every minute with the same live states as the menu, so the two agree within a minute, evenings and weekends included. Without it, the page changes only on sweeps.
 - **Which sessions:** automatic. Every sweep, and every menu bar refresh, discovers running sessions plus anything active in the last 3 days, from every source.
   - New sessions join within a minute (or on the next sweep without the menu bar) and are tagged **New** for about an hour.
