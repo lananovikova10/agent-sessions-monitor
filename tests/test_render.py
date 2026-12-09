@@ -1,4 +1,8 @@
+import json
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -41,10 +45,95 @@ class Render(unittest.TestCase):
         self.assertIn("All clear. Nothing is waiting on you.", page)
         self.assertIn("No other sessions.", page)
 
-    def test_reloads_every_minute(self):
+    def render_files(self, sessions, advice=None):
+        """(page, data.js text, files left in the folder)."""
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "index.html")
+            render.render(sessions, advice or {}, out, checked_at=1_800_000_000, next_at=1_800_003_600)
+            with open(out) as fh:
+                page = fh.read()
+            with open(os.path.join(d, render.DATA_JS)) as fh:
+                data = fh.read()
+            return page, data, sorted(os.listdir(d))
+
+    def test_updates_in_place_instead_of_reloading(self):
         page = self.render([])
-        self.assertIn('<meta http-equiv="refresh" content="60">', page)
-        self.assertIn("This page reloads every minute.", page)
+        self.assertNotIn('<meta http-equiv="refresh"', page.replace("<noscript><meta http-equiv", ""))
+        self.assertIn('<noscript><meta http-equiv="refresh" content="60"></noscript>', page)  # no-JS fallback
+        self.assertIn("This page updates in place every minute, except while you are selecting text", page)
+        self.assertIn("selectionchange", page)
+
+    def test_data_file_matches_the_page(self):
+        page, data, files = self.render_files([strip("a", "question", name="demo-project"), strip("b", "working")])
+        self.assertEqual(files, ["data.js", "index.html"])  # no temp files left behind
+        prefix, suffix = "window.afccData && afccData(", ");\n"
+        self.assertTrue(data.startswith(prefix) and data.endswith(suffix))
+        payload = json.loads(data[len(prefix):-len(suffix)])
+        self.assertEqual(payload["title"], "(1) Agent Flight Control Center")
+        self.assertEqual(set(payload["parts"]), {"atis", "notam", "board", "radar", "needs", "rest"})
+        for key, html in payload["parts"].items():
+            self.assertIn(f'data-live="{key}" data-v="{payload["v"][key]}">{html}</', page)
+        self.assertEqual([b["name"] for b in payload["blips"]], ["demo-project", "b"])
+        self.assertIn("demo-project", payload["parts"]["needs"])
+
+    def test_part_versions_change_only_with_their_content(self):
+        _, one, _ = self.render_files([strip("a", "working")])
+        _, two, _ = self.render_files([strip("a", "working"), strip("b", "ended")])
+        v1, v2 = (json.loads(x[x.index("(") + 1:x.rindex(")")])["v"] for x in (one, two))
+        self.assertEqual(v1["atis"], v2["atis"])
+        self.assertEqual(v1["needs"], v2["needs"])
+        self.assertNotEqual(v1["rest"], v2["rest"])
+
+    def test_makes_no_network_requests(self):
+        page, data, _ = self.render_files([strip("a", "question"), strip("b", "working")])
+        for text in (page, data):
+            self.assertIsNone(re.search(r"https?://", text))
+            self.assertNotIn("@import", text)
+            self.assertNotIn("url(", text)
+        self.assertNotIn("<link", page)
+        self.assertNotIn("fonts.googleapis", page)
+
+    def test_follows_the_system_theme_with_a_toggle(self):
+        page = self.render([])
+        self.assertIn('@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { color-scheme: light;', page)
+        self.assertIn(':root[data-theme="light"] { color-scheme: light;', page)
+        self.assertIn('id="theme"', page)
+        self.assertIn('localStorage.getItem("afcc-theme")', page)
+        self.assertNotIn("#0f1513\"", page)  # the radar takes its colours from the theme
+
+    def test_radar_pauses_when_hidden(self):
+        page = self.render([])
+        self.assertIn("visibilitychange", page)
+        self.assertIn("cancelAnimationFrame(raf)", page)
+        self.assertIn("prefers-reduced-motion", page)
+
+    def test_radar_has_a_text_alternative(self):
+        page = self.render([strip("w", "working", name="Demo worker"), strip("q", "blocked", name="Fix login bug"),
+                            strip("n", "not_found", name="Unreadable demo")])
+        self.assertIn('<canvas id="radar" width="560" height="560" aria-hidden="true">', page)
+        text = page.split('data-live="radar"', 1)[1].split("</div>", 1)[0]
+        self.assertIn("nearest the centre first", text)
+        self.assertLess(text.index("Fix login bug: Blocked: needs approval"), text.index("Demo worker: Working"))
+        self.assertNotIn("Unreadable demo", text)  # not plotted, so not listed
+        self.assertIn("Radar: no sessions.", self.render([]))
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_scripts_parse(self):
+        page, data, _ = self.render_files([strip("a", "blocked", last_assistant="Demo\n" * 40, resume_cmd="demo --resume"),
+                                           strip("b", "working")], {})
+        scripts = re.findall(r"<script>(.*?)</script>", page, re.S) + [data]
+        self.assertEqual(len(scripts), 3)
+        with tempfile.TemporaryDirectory() as d:
+            for i, body in enumerate(scripts):
+                path = os.path.join(d, f"s{i}.js")
+                with open(path, "w") as fh:
+                    fh.write(body)
+                res = subprocess.run(["node", "--check", path], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_flap_counters_read_as_numbers(self):
+        self.assertEqual(render._flaps(3), '<span class="sr-only">3</span><span class="flap" aria-hidden="true">0</span>'
+                                           '<span class="flap" aria-hidden="true">3</span>')
 
     def test_advice_older_than_latest_activity_is_marked(self):
         advice = {"a": {"fingerprint": "old", "needs_you": True, "urgency": "now", "headline": "Answer the demo question",

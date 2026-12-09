@@ -8,8 +8,11 @@ Read-only: it never types into or changes a session.
 
 ## Use
 
-- **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every minute, and the tab title shows how many sessions need you.
+- **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. Every minute it updates in place from `dashboard/data.js`, without a reload, and the tab title shows how many sessions need you.
+  - Updates wait while you have text selected. In a hidden tab the clock, the radar and the updates all stop, and they catch up when you come back.
   - While the menu bar plugin (below) runs, the page is re-rendered every minute with the same live states as the menu, so the two agree within a minute, evenings and weekends included. Without it, the page changes only on sweeps.
+  - It follows the system's light or dark setting. **Theme** in the header switches between Auto, Light and Dark, and the browser remembers your choice. Printing always uses the light look.
+  - It uses system fonts and makes no network requests, so it works offline. Screen readers get the radar as a list, nearest the centre first.
 - **Which sessions:** automatic. Every sweep, and every menu bar refresh, discovers running sessions plus anything active in the last 3 days, from every source.
   - New sessions join within a minute (or on the next sweep without the menu bar) and are tagged **New** for about an hour.
   - In `sessions.toml` you can change the window or the sources, pin a session with `[[session]]`, or drop one with `[[exclude]]`. To stop a session counting as needing you for a while, snooze it or mark it done from the menu bar (below).
@@ -29,7 +32,7 @@ Read-only: it never types into or changes a session.
 2. Rules assign each session a state: blocked, question, ready, stalled, your turn, working, dormant, ended, or unreadable.
    - Parsed facts are cached per file in `state/facts.json` by size and modification time. A transcript that only grew is read from where the last read stopped, so a refresh reads only new lines. The cache resets when the monitor's code changes.
 3. `monitor/advise.py` sends sessions whose facts changed to `claude -p` (no tools, Sonnet) for advice. Unchanged sessions reuse cached advice from `state/advice.json`.
-4. `monitor/render.py` writes `dashboard/index.html`. The latest raw snapshot is in `state/latest.json`.
+4. `monitor/render.py` writes `dashboard/index.html` and `dashboard/data.js`, which holds the same content for the open page to update from. The latest raw snapshot is in `state/latest.json`.
    - Advice written for older facts is marked "advice is from before the latest activity": the strip then leads with the live state and its priority comes from the state rules.
 
 Optional settings in `sessions.toml`:
