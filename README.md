@@ -39,13 +39,16 @@ Optional settings in `sessions.toml`:
 model = "sonnet"          # model for advice
 advice_timeout_s = 300
 live_advice = true        # false: advice only from sweeps, never from the menu bar
+theme = "plain"           # "aviation": air traffic control wording ("Holding", "Lost comms") on the page and menu
 ```
+
+States read in plain words on the page and the menu bar: Blocked: needs approval, Asked you a question, Ready for review, Stalled: no progress, Your turn, Working, Idle 2+ days, Ended, Can't read. The status board's legend says what each one means.
 
 ## Limits
 
-- Sessions from older Claude Code versions, and Yab helper agents, keep no transcript, so they show as "Unreadable".
+- Sessions from older Claude Code versions, and Yab helper agents, keep no transcript, so they show as "Can't read".
 - Without the Claude Code hooks (below), a permission prompt can't be seen directly. A non-long-running tool that has been pending for over 3 minutes while the session is busy is reported as "likely a permission prompt". A pending Bash command counts as running, so a Bash prompt shows as working.
-- With the hooks, a command you approved keeps showing "Holding" until it finishes, because Claude Code reports nothing between the approval and the result.
+- With the hooks, a command you approved keeps showing "Blocked: needs approval" until it finishes, because Claude Code reports nothing between the approval and the result.
 - A question the agent answers itself ("Why did it fail? Because…") doesn't count as asking you, unless it speaks to you ("Want me to…?") or is followed only by a list of options.
 - Cursor CLI stores only your prompts locally, so its strips can't show the agent's reply.
 - The Air cloud reader handles the CLI's JSON generically and hasn't been tested on real output yet, because the sign-in had expired. Check the first sweep after `aircli login`.
@@ -58,7 +61,7 @@ Claude Code doesn't record a pending permission prompt anywhere the monitor can 
 
 - **Install:** `python3 -I monitor/hooks.py install` adds a `Notification` and a `Stop` hook to `~/.claude/settings.json` (your file from before the first change is kept as `settings.json.afcc-backup`; if `settings.json` is a symlink, its target is edited and the link stays). `python3 -I monitor/hooks.py uninstall` removes them. Sessions that were already running may need a restart to pick them up.
 - **What they do:** on a permission prompt, an MCP question, an idle prompt or a finished turn, the hook writes the time to `state/hooks/<session id>.json`. It never prints, never blocks a session and changes no session file.
-- **How they're used:** an event counts while the session's transcript has nothing newer. A permission prompt shows as "Holding" (blocked) on the next menu refresh; a finished turn shows as your turn even if the registry still says busy. Without events, the rules above apply.
+- **How they're used:** an event counts while the session's transcript has nothing newer. A permission prompt shows as "Blocked: needs approval" on the next menu refresh; a finished turn shows as your turn even if the registry still says busy. Without events, the rules above apply.
 
 ## Menu bar (SwiftBar)
 

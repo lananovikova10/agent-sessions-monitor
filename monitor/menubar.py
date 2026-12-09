@@ -83,6 +83,14 @@ def _config() -> dict:
         return tomllib.load(fh)
 
 
+def _theme() -> str | None:
+    """The label theme from [monitor] in sessions.toml (see render.THEMES); None means plain."""
+    try:
+        return _config().get("monitor", {}).get("theme")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+
 def snapshot() -> tuple[list[dict], dict, dict]:
     """Live sessions (Air taken from the last sweep, since it needs the network) + cached advice + last sweep."""
     cfg = _config()
@@ -115,7 +123,7 @@ def write_page(sessions: list[dict], advice: dict, latest: dict, now: float) -> 
     os.makedirs(os.path.dirname(DASHBOARD), exist_ok=True)
     render.render(sessions, advice, DASHBOARD, error=latest.get("error"), notices=latest.get("notices"),
                   checked_at=latest.get("checked_at"), live_at=now,
-                  next_at=render.next_check(now, run_mod.HOURS, run_mod.WEEKDAYS))
+                  next_at=render.next_check(now, run_mod.HOURS, run_mod.WEEKDAYS), theme_name=_theme())
 
 
 def due_for_advice(sessions: list[dict], advice: dict, asked: dict, now: float) -> list[str]:
@@ -261,6 +269,8 @@ def menu() -> str:
     except Exception as exc:
         asking = []
         problems.append(f"Advice couldn't be requested: {exc}")
+    theme = _theme()
+    words = render.theme(theme)[1]
     waiting = [s for s in sessions if render.needs_you(s, advice.get(s["key"], {}))]
     urgent = [s for s in waiting if advice.get(s["key"], {}).get("urgency") == "now" or s["state"] in ("blocked", "question")]
 
@@ -273,7 +283,7 @@ def menu() -> str:
     for p in problems:
         out.append(line(p, color="#d84a43", size=11, length=80))
     for n in latest.get("notices") or []:
-        out.append(line(f"NOTAM: {n}", color="#cfa628", size=11, length=80))
+        out.append(line(f"{words['notice']}: {n}", color="#cfa628", size=11, length=80))
     out.append("---")
 
     by_state: dict[str, list[dict]] = {}
@@ -281,7 +291,7 @@ def menu() -> str:
         by_state.setdefault("dismissed" if s.get("dismissed") else s["state"], []).append(s)
     for state in sorted(by_state, key=lambda k: collect.STATE_ORDER.get(k, 99)):
         group = sorted(by_state[state], key=lambda s: -(s.get("last_activity_ts") or 0))
-        label = "Dismissed" if state == "dismissed" else render.STATE_LABEL.get(state, (state,))[0]
+        label = "Dismissed" if state == "dismissed" else render.state_label(state, theme)
         out.append(line(f"{label.upper()} · {len(group)}", size=11, color="gray"))
         for s in group:
             a = advice.get(s["key"], {})
@@ -292,7 +302,7 @@ def menu() -> str:
                             href=f"file://{DASHBOARD}", tooltip=clean(a.get("headline") or s.get("reason") or "")))
             if s.get("dismissed"):
                 out.append(line(f"--{s['dismissed'].get('label')} · "
-                                f"{render.STATE_LABEL.get(s['state'], (s['state'],))[0]}", color="gray", size=12))
+                                f"{render.state_label(s['state'], theme)}", color="gray", size=12))
             needed = a.get("needed_from_you") if fresh else None
             if not needed:
                 needed = (a.get("headline") if fresh and mine else None) or (s.get("reason") if mine else "Nothing right now")

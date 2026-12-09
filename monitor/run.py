@@ -91,7 +91,7 @@ def main() -> int:
     _save_json(os.path.join(STATE_DIR, "latest.json"),
                {"checked_at": started, "error": error, "notices": notices, "sessions": sessions, "advice": advice})
     render_mod.render(sessions, advice, DASHBOARD, error=error, notices=notices, checked_at=started,
-                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS))
+                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS), theme_name=settings.get("theme"))
 
     needs = [s["name"] for s in sessions if render_mod.needs_you(s, advice.get(s["key"], {}))]
     new = [s["name"] for s in sessions if s.get("is_new")]
