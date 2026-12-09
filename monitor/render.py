@@ -1,8 +1,9 @@
 """Render the local dashboard, Agent Flight Control Center (dashboard/index.html).
 
-Metaphor: an air traffic controller's desk. Each session is a paper flight progress strip in a
-strip bay; the holder colour is its state. The header carries a departure-board counter and a
-radar scope where sessions that need you sit closest to the field.
+Look: a controller's console. Each session is a paper strip in a bay; the holder colour is its state.
+The header carries a counter, a status board with a legend, and a radar where sessions that need you
+sit closest to the centre. Labels are plain words by default; `theme = "aviation"` under [monitor] in
+sessions.toml brings back the air traffic control wording (see THEMES).
 """
 from __future__ import annotations
 
@@ -13,8 +14,24 @@ import os
 import re
 import time
 
-# state -> (strip label, short board label)
+from collect import DORMANT_HOURS, STALL_MINUTES
+
+# state -> (label, short board label, what it means). Plain words, readable without a glossary.
 STATE_LABEL = {
+    "blocked": ("Blocked: needs approval", "Blocked",
+                "Waiting for your permission, or your answer to a tool's question, before it can go on."),
+    "question": ("Asked you a question", "Question", "Its last message asks you something."),
+    "ready": ("Ready for review", "Ready for review", "Finished its turn and opened or updated a pull request."),
+    "stalled": ("Stalled: no progress", "Stalled", f"Marked busy, but nothing has happened for {STALL_MINUTES}+ minutes."),
+    "your_turn": ("Your turn", "Your turn", "Finished its turn and waits for your next instruction."),
+    "working": ("Working", "Working", "The agent is busy. Nothing needed from you."),
+    "dormant": (f"Idle {DORMANT_HOURS // 24}+ days", f"Idle {DORMANT_HOURS // 24}+ days",
+                f"Untouched for {DORMANT_HOURS // 24} days or more. Never counts as needing you."),
+    "ended": ("Ended", "Ended", "Its process has exited. Resume it to continue."),
+    "not_found": ("Can't read", "Can't read", "No transcript the monitor can read, so its state is unknown."),
+}
+# The optional aviation theme: same states and meanings, air traffic control wording.
+AVIATION_LABEL = {k: (lbl, short, STATE_LABEL[k][2]) for k, (lbl, short) in {
     "blocked": ("Holding · needs your clearance", "Holding"),
     "question": ("Calling you", "Calling you"),
     "ready": ("On final · ready for review", "On final"),
@@ -24,18 +41,37 @@ STATE_LABEL = {
     "dormant": ("Parked", "Parked"),
     "ended": ("Off frequency", "Off freq"),
     "not_found": ("No transponder", "No transponder"),
+}.items()}
+WORDS = {
+    "plain": {"sector": "Agent sessions", "needs": "Need you", "rest": "Other sessions", "strips": "sessions",
+              "total": "sessions", "now": "need you now", "calm": "Nothing urgent", "new": "new",
+              "empty_needs": "All clear. Nothing is waiting on you.", "empty_rest": "No other sessions.",
+              "notice": "Note", "scope": "Radar", "ring": "Centre: needs you", "log": "Details",
+              "you": "You", "agent": "Agent", "said": "last message", "silent": "No message.",
+              "contact": "Resume", "last": "Last activity", "legend": "What the states mean"},
+    "aviation": {"sector": "Agent sessions sector", "needs": "Awaiting your clearance", "rest": "Other traffic",
+                 "strips": "strips", "total": "on frequency", "now": "need clearance now", "calm": "No immediate calls",
+                 "new": "new on frequency", "empty_needs": "Bay clear. Nothing is waiting on your clearance.",
+                 "empty_rest": "No other traffic.", "notice": "NOTAM", "scope": "Scope", "ring": "Inner ring: needs you",
+                 "log": "Flight log", "you": "Controller (you)", "agent": "Pilot (agent)", "said": "last transmission",
+                 "silent": "No transmission.", "contact": "Contact", "last": "Last contact", "legend": "Legend"},
 }
+THEMES = {"plain": (STATE_LABEL, WORDS["plain"]), "aviation": (AVIATION_LABEL, WORDS["aviation"])}
 TYPE_CODE = {"claude": "CLDE", "codex": "CODX", "air": "AIRC", "junie": "JUNI", "factory": "DROI",
              "gemini": "GEMI", "cursor": "CURS"}
 URGENCY_RANK = {"now": 0, "soon": 1, "later": 2}
-NATO = ("Alfa Bravo Charlie Delta Echo Foxtrot Golf Hotel India Juliett Kilo Lima Mike November Oscar Papa "
-        "Quebec Romeo Sierra Tango Uniform Victor Whiskey X-ray Yankee Zulu").split()
 
 e = html.escape
 
 
-def _label(state: str) -> str:
-    return STATE_LABEL.get(state, (state, state))[0]
+def theme(name: str | None = None) -> tuple[dict, dict]:
+    """(state labels, words) for a theme name; plain for None or an unknown name."""
+    return THEMES.get(name, THEMES["plain"]) if isinstance(name, str) else THEMES["plain"]
+
+
+def state_label(state: str, name: str | None = None, short: bool = False) -> str:
+    """The label for a state in a theme, e.g. "Blocked: needs approval"."""
+    return theme(name)[0].get(state, (state, state))[1 if short else 0]
 
 
 def _rel(ts: float | None) -> str:
@@ -53,21 +89,9 @@ def _inline(text: str) -> str:
     return out
 
 
-def _squawk(s: dict) -> str:
-    """Transponder code: four octal digits, stable per session. 7600 (radio failure) when stalled."""
-    if s["state"] == "stalled":
-        return "7600"
-    h = int(hashlib.sha256(s["key"].encode()).hexdigest(), 16)
-    while True:
-        code = "".join(str((h >> (3 * i)) & 7) for i in range(4))
-        if code not in ("7500", "7600", "7700", "1200", "0000"):
-            return code
-        h >>= 12
-
-
-def _log(label: str, who: str, text: str | None) -> str:
-    body = f'<pre class="excerpt">{e(text)}</pre>' if text else '<p class="none">No transmission.</p>'
-    return f'<section><h4><span>{who}</span> {label}</h4>{body}</section>'
+def _log(who: str, text: str | None, w: dict) -> str:
+    body = f'<pre class="excerpt">{e(text)}</pre>' if text else f'<p class="none">{w["silent"]}</p>'
+    return f'<section><h4><span>{who}</span> {w["said"]}</h4>{body}</section>'
 
 
 def outdated(s: dict, a: dict) -> bool:
@@ -86,8 +110,9 @@ def urgency(s: dict, a: dict) -> str:
     return "soon" if needs_you(s, a) else "later"
 
 
-def _strip(s: dict, a: dict) -> str:
+def _strip(s: dict, a: dict, theme_name: str | None = None) -> str:
     state = s["state"]
+    w = theme(theme_name)[1]
     steps = a.get("next_steps") or []
     project = os.path.basename((s.get("cwd") or "").rstrip("/")) or "—"
     old = outdated(s, a)
@@ -98,7 +123,7 @@ def _strip(s: dict, a: dict) -> str:
     pending = "".join(f'<li><code>{e(str(p.get("tool")))}</code> {e(p.get("summary") or "")}</li>'
                       for p in s.get("pending") or [])
     resume = s.get("resume_cmd")
-    contact = (f'<div class="contact"><span class="lbl">Contact</span><code>{e(resume)}</code>'
+    contact = (f'<div class="contact"><span class="lbl">{w["contact"]}</span><code>{e(resume)}</code>'
                f'<button type="button" class="copy" data-copy="{e(resume)}">Copy</button></div>') if resume else ""
     if old:  # the live state leads; the old steps stay, marked, until new advice arrives
         stale = '<span class="stale">advice is from before the latest activity</span>'
@@ -111,30 +136,30 @@ def _strip(s: dict, a: dict) -> str:
 <article class="strip s-{state}" id="strip-{e(s['key'])}">
   <div class="c-call">
     <div class="callsign">{e(str(s.get('name')))}{'<span class="new">New</span>' if s.get('is_new') else ''}</div>
-    <div class="type"><span>{TYPE_CODE.get(s['kind'], s['kind'].upper()[:4])}</span><span>SQ {_squawk(s)}</span></div>
+    <div class="type"><span>{TYPE_CODE.get(s['kind'], s['kind'].upper()[:4])}</span></div>
     <div class="app">{e(str(s.get('app') or ''))}{' · pinned' if s.get('pinned') else ''}</div>
     <div class="route" title="{e(s.get('cwd') or '')}">{e(project)}</div>
   </div>
   <div class="c-main">
-    <div class="phase">{_label(state)}{f'<span class="dismissed">{e(s["dismissed"].get("label") or "")}</span>' if s.get('dismissed') else ''}</div>
+    <div class="phase">{e(state_label(state, theme_name))}{f'<span class="dismissed">{e(s["dismissed"].get("label") or "")}</span>' if s.get('dismissed') else ''}</div>
     <p class="headline">{_inline(headline)}{stale}</p>
     {f'<p class="needed"><span class="lbl">Needed from you</span> {_inline(needed)}</p>' if needed.strip() and needed.strip().lower() != 'nothing' else ''}
     {instr}
     {f'<div class="prs">{prs}</div>' if prs else ''}
   </div>
   <div class="c-time">
-    <div><span class="lbl">Last contact</span><span class="val">{_rel(s.get('last_activity_ts'))}</span></div>
+    <div><span class="lbl">{w["last"]}</span><span class="val">{_rel(s.get('last_activity_ts'))}</span></div>
     <div><span class="lbl">Priority</span><span class="val prio p-{e(urgency_.lower())}">{e(urgency_)}</span></div>
   </div>
   <details class="log" data-key="{e(s['key'])}">
-    <summary>Flight log</summary>
+    <summary>{w["log"]}</summary>
     <div class="log-grid">
       <section><h4>Status</h4><p>{e(s.get('reason') or '')}</p>
         {f'<h4>Pending</h4><ul class="pending">{pending}</ul>' if pending else ''}
         {contact}
       </section>
-      {_log('last transmission', 'Controller (you)', s.get('last_user'))}
-      {_log('last transmission', 'Pilot (agent)', s.get('last_assistant'))}
+      {_log(w['you'], s.get('last_user'), w)}
+      {_log(w['agent'], s.get('last_assistant'), w)}
     </div>
   </details>
 </article>"""
@@ -170,9 +195,10 @@ def next_check(now: float, hours: range, weekdays: set[int]) -> float:
 
 def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | None = None, notices: list[str] | None = None,
            checked_at: float | None = None, next_at: float | None = None, live_at: float | None = None,
-           refresh_s: int = 60) -> None:
+           refresh_s: int = 60, theme_name: str | None = None) -> None:
     """Write the page. checked_at: the sweep the advice comes from (None: never); live_at: when the states
-    were read (the menu bar's minute tick), defaulting to the sweep."""
+    were read (the menu bar's minute tick), defaulting to the sweep. theme_name: "plain" (default) or "aviation"."""
+    labels, w = theme(theme_name)
     live_at = live_at or checked_at or time.time()
     needs, rest = [], []
     for s in sessions:
@@ -184,39 +210,41 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     for s in sessions:
         counts[s["state"]] = counts.get(s["state"], 0) + 1
     board_rows = "".join(
-        f'<li class="row s-{k}"><span class="lamp"></span><span class="what">{STATE_LABEL[k][1]}</span>{_flaps(counts[k])}</li>'
-        for k in STATE_LABEL if counts.get(k))
+        f'<li class="row s-{k}" title="{e(labels[k][0])}: {e(labels[k][2])}"><span class="lamp"></span>'
+        f'<span class="what">{e(labels[k][1])}</span>{_flaps(counts[k])}</li>'
+        for k in labels if counts.get(k))
+    legend = "".join(f'<div class="s-{k}"><dt><span class="lamp"></span>{e(lbl)}</dt><dd>{e(meaning)}</dd></div>'
+                     for k, (lbl, _, meaning) in labels.items())
     now_count = sum(1 for s, a in needs if urgency(s, a) == "now")
 
     lt = time.localtime(live_at)
     swept = time.localtime(checked_at) if checked_at else None
-    atis = NATO[(lt.tm_yday * 24 + lt.tm_hour) % len(NATO)]
     blips = [{"name": str(s.get("name")), "state": s["state"],
               "h": int(hashlib.sha256(s["key"].encode()).hexdigest()[:8], 16) / 0xFFFFFFFF}
              for s in sessions if s["state"] != "not_found"]
 
     msgs = ([f"Advice wasn't refreshed on this sweep: {error[:400]}"] if error else []) + list(notices or [])
-    err_html = "".join(f'<div class="notam"><b>NOTAM</b> {_inline(m)}</div>' for m in msgs)
+    err_html = "".join(f'<div class="notam"><b>{w["notice"]}</b> {_inline(m)}</div>' for m in msgs)
     new_n = sum(1 for s in sessions if s.get("is_new"))
     apps = sorted({str(s.get("app")) for s in sessions if s.get("app")})
-    needs_html = "".join(_strip(s, a) for s, a in needs) or \
-        '<p class="empty">Bay clear. Nothing is waiting on your clearance.</p>'
-    rest_html = "".join(_strip(s, a) for s, a in rest) or '<p class="empty">No other traffic.</p>'
+    needs_html = "".join(_strip(s, a, theme_name) for s, a in needs) or f'<p class="empty">{w["empty_needs"]}</p>'
+    rest_html = "".join(_strip(s, a, theme_name) for s, a in rest) or f'<p class="empty">{w["empty_rest"]}</p>'
 
     page = TEMPLATE.format(
         title=(f"({len(needs)}) " if needs else "") + "Agent Flight Control Center",
         refresh=refresh_s,
         refresh_text="minute" if refresh_s == 60 else f"{refresh_s // 60} minutes" if refresh_s % 60 == 0 else f"{refresh_s} seconds",
-        atis=atis,
+        sector=w["sector"], needs_label=w["needs"], rest_label=w["rest"], strips=w["strips"], on=w["total"],
+        scope=w["scope"], ring=w["ring"], legend_label=w["legend"], legend=legend,
         live=time.strftime("%H:%M", lt),
         checked=time.strftime("%H:%M", swept) if swept else "never",
         checked_day=time.strftime("%a %d %b", swept) if swept else "",
         next_check=time.strftime("%a %H:%M", time.localtime(next_at)) if next_at else "—",
         needs_flaps=_flaps(len(needs)),
-        now_line=(f'<span class="urgent">{now_count} need clearance now</span>' if now_count else
-                  '<span class="calm">No immediate calls</span>'),
+        now_line=(f'<span class="urgent">{now_count} {w["now"]}</span>' if now_count else
+                  f'<span class="calm">{w["calm"]}</span>'),
         total=len(sessions),
-        new_line=(f' · <span class="new-n">{new_n} new on frequency</span>' if new_n else ''),
+        new_line=(f' · <span class="new-n">{new_n} {w["new"]}</span>' if new_n else ''),
         apps=e(", ".join(apps)) or "none",
         board_rows=board_rows,
         notam=err_html,
@@ -242,8 +270,8 @@ TEMPLATE = """<!doctype html>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=B612:wght@400;700&family=B612+Mono:wght@400;700&display=swap">
 <style>
-/* Layout: a controller's console. Top: facility ident, clock, departure-board counter, radar scope.
-   Below: two strip bays (awaiting your clearance / other traffic) of paper flight progress strips.
+/* Layout: a controller's console. Top: ident, clock, counter, status board with its legend, radar.
+   Below: two bays (need you / other sessions) of paper strips, one per session.
    Deliberately one look: dark console, buff paper strips, coloured strip holders. */
 :root {{
   color-scheme: dark;
@@ -293,6 +321,10 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 .flap::after {{ content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: rgba(0,0,0,.65);
   box-shadow: 0 1px 0 rgba(255,255,255,.06); }}
 .lbl {{ font: 700 10px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; color: var(--muted); }}
+.legend {{ grid-column: 1 / -1; border-top: 1px solid var(--bezel); padding-top: 12px; }}
+.legend dl {{ margin: 8px 0 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px 18px; }}
+.legend dt {{ display: flex; align-items: center; gap: 8px; font: 700 12px var(--font-mono); letter-spacing: .04em; }}
+.legend dd {{ margin: 2px 0 0 17px; font-size: 12px; color: var(--muted); }}
 .scope {{ background: var(--panel); border: 1px solid var(--bezel); border-radius: 6px; padding: 10px;
   display: grid; gap: 6px; justify-items: center; }}
 .scope canvas {{ width: 100%; max-width: 280px; aspect-ratio: 1; display: block; }}
@@ -388,9 +420,9 @@ footer code {{ background: var(--panel); }}
 <main class="wrap">
   <header class="ident">
     <div>
-      <div class="fac">AFCC · Agent sessions sector</div>
+      <div class="fac">AFCC · {sector}</div>
       <h1>Agent Flight Control Center</h1>
-      <div class="atis">Information <b>{atis}</b> · States <b>{live}</b> · Advice sweep <b>{checked}</b> {checked_day} · Next sweep <b>{next_check}</b></div>
+      <div class="atis">States <b>{live}</b> · Advice sweep <b>{checked}</b> {checked_day} · Next sweep <b>{next_check}</b></div>
     </div>
     <div class="clock"><span id="clock">--:--:--</span><small>Local time</small></div>
   </header>
@@ -398,24 +430,25 @@ footer code {{ background: var(--panel); }}
   <section class="console">
     <div class="board">
       <div class="board-main">
-        <span class="lbl">Awaiting your clearance</span>
+        <span class="lbl">{needs_label}</span>
         <div class="flaps">{needs_flaps}</div>
-        <div class="sub">of {total} on frequency · {now_line}{new_line}</div>
+        <div class="sub">of {total} {on} · {now_line}{new_line}</div>
         <div class="sub apps">Sources: {apps}</div>
       </div>
       <ul class="rows">{board_rows}</ul>
+      <div class="legend"><span class="lbl">{legend_label}</span><dl>{legend}</dl></div>
     </div>
     <div class="scope">
-      <span class="lbl"><span>Scope</span><span>Inner ring: needs you</span></span>
+      <span class="lbl"><span>{scope}</span><span>{ring}</span></span>
       <canvas id="radar" width="560" height="560" aria-label="Radar scope: sessions plotted by state, those needing you nearest the centre"></canvas>
     </div>
   </section>
   <section class="bay">
-    <div class="bay-head"><h2>Bay 1 · Awaiting your clearance</h2><span class="lbl">{needs_n} strips · most urgent first</span></div>
+    <div class="bay-head"><h2>Bay 1 · {needs_label}</h2><span class="lbl">{needs_n} {strips} · most urgent first</span></div>
     <div class="rack">{needs}</div>
   </section>
   <section class="bay other">
-    <div class="bay-head"><h2>Bay 2 · Other traffic</h2><span class="lbl">{rest_n} strips</span></div>
+    <div class="bay-head"><h2>Bay 2 · {rest_label}</h2><span class="lbl">{rest_n} {strips}</span></div>
     <div class="rack">{rest}</div>
   </section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice

@@ -4,6 +4,7 @@ import time
 import unittest
 
 import helpers  # noqa: F401
+import collect
 import render
 
 
@@ -37,7 +38,8 @@ class Render(unittest.TestCase):
 
     def test_empty_bay(self):
         page = self.render([])
-        self.assertIn("Bay clear", page)
+        self.assertIn("All clear. Nothing is waiting on you.", page)
+        self.assertIn("No other sessions.", page)
 
     def test_reloads_every_minute(self):
         page = self.render([])
@@ -63,6 +65,43 @@ class Render(unittest.TestCase):
         self.assertIn("Answer the demo question", page)
         self.assertIn("Pick a database", page)
         self.assertNotIn("advice is from before", page)
+
+    def test_plain_labels_by_default(self):
+        page = self.render([strip("a", "blocked"), strip("b", "ended"), strip("c", "not_found"), strip("d", "dormant")])
+        for label in ("Blocked: needs approval", "Can&#x27;t read", "Idle 2+ days", "Ended"):
+            self.assertIn(label, page)
+        for jargon in ("Holding", "Off frequency", "No transponder", "NOTAM", "Information <b>", "SQ ",
+                       "Controller (you)", "Pilot (agent)", "clearance", "Flight log", "Other traffic"):
+            self.assertNotIn(jargon, page)
+
+    def test_aviation_theme_is_optional(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "index.html")
+            render.render([strip("a", "blocked")], {}, out, notices=["Demo notice"], theme_name="aviation")
+            with open(out) as fh:
+                page = fh.read()
+        self.assertIn("Holding · needs your clearance", page)
+        self.assertIn("<b>NOTAM</b>", page)
+        self.assertIn("Pilot (agent)", page)
+        self.assertNotIn("SQ ", page)  # squawk codes are gone in every theme
+
+    def test_unknown_theme_falls_back_to_plain(self):
+        self.assertEqual(render.state_label("blocked", "nope"), "Blocked: needs approval")
+        self.assertEqual(render.state_label("blocked", ["not", "a", "name"]), "Blocked: needs approval")
+        self.assertEqual(render.state_label("blocked", "aviation", short=True), "Holding")
+
+    def test_legend_explains_every_state(self):
+        page = self.render([strip("a", "working")])
+        legend = page.split('<div class="legend">', 1)[1].split("</dl>", 1)[0]
+        self.assertIn("What the states mean", legend)
+        for state, (label, _, meaning) in render.STATE_LABEL.items():
+            self.assertIn(f'<div class="s-{state}">', legend)
+            self.assertIn(meaning.replace("'", "&#x27;"), legend)
+
+    def test_themes_cover_the_same_states_and_words(self):
+        self.assertEqual(set(render.STATE_LABEL), set(collect.STATE_ORDER))
+        self.assertEqual(set(render.STATE_LABEL), set(render.AVIATION_LABEL))
+        self.assertEqual(set(render.WORDS["plain"]), set(render.WORDS["aviation"]))
 
     def test_header_shows_live_time_and_sweep(self):
         with tempfile.TemporaryDirectory() as d:

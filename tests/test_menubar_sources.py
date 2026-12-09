@@ -110,6 +110,30 @@ class LiveTick(unittest.TestCase):
         with open(menubar.DASHBOARD) as fh:
             self.assertIn("Pick a demo database", fh.read())
 
+    def menu(self, config):
+        sessions = [live("a", "blocked", "f1"), live("b", "ended", "f2")]
+        with mock.patch.object(menubar, "snapshot", lambda: (sessions, {}, {"notices": ["Demo notice"]})), \
+                mock.patch.object(menubar, "_config", lambda: config), \
+                mock.patch.dict(os.environ, {"AFCC_MENUBAR": "", "SWIFTBAR_PLUGIN_PATH": ""}):
+            return menubar.menu()
+
+    def test_menu_uses_plain_labels(self):
+        out = self.menu({"monitor": {}})
+        self.assertIn("BLOCKED: NEEDS APPROVAL · 1", out)
+        self.assertIn("ENDED · 1", out)
+        self.assertIn("Note: Demo notice", out)
+        for jargon in ("HOLDING", "OFF FREQUENCY", "NOTAM"):
+            self.assertNotIn(jargon, out)
+        with open(menubar.DASHBOARD) as fh:  # the page re-rendered by the tick agrees
+            self.assertIn("Blocked: needs approval", fh.read())
+
+    def test_menu_follows_the_aviation_theme(self):
+        out = self.menu({"monitor": {"theme": "aviation"}})
+        self.assertIn("HOLDING · NEEDS YOUR CLEARANCE · 1", out)
+        self.assertIn("NOTAM: Demo notice", out)
+        with open(menubar.DASHBOARD) as fh:
+            self.assertIn("Holding · needs your clearance", fh.read())
+
     def test_write_page_uses_live_states(self):
         menubar.write_page([live("a", "question", "f1")], {}, {"checked_at": NOW - 3600}, NOW)
         with open(menubar.DASHBOARD) as fh:
