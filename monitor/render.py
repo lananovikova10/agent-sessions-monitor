@@ -166,10 +166,24 @@ def _strip(s: dict, a: dict, theme_name: str | None = None) -> str:
 
 
 def _flaps(n: int, width: int = 2) -> str:
-    return "".join(f'<span class="flap">{d}</span>' for d in str(n).rjust(width, "0")[-width:])
+    """Split-flap digits; screen readers get the plain number instead."""
+    return f'<span class="sr-only">{n}</span>' + "".join(
+        f'<span class="flap" aria-hidden="true">{d}</span>' for d in str(n).rjust(width, "0")[-width:])
 
 
 RULE_NEEDS_YOU = ("blocked", "question", "ready", "your_turn", "stalled")
+# Radar distance from the centre per state (fraction of the radius); unreadable sessions aren't plotted.
+RADAR_RANGE = {"blocked": .16, "question": .26, "ready": .34, "stalled": .44, "your_turn": .5, "working": .64,
+               "dormant": .82, "ended": .92}
+# The page polls this file (next to index.html) and updates in place; a plain <script> loads from file:// too.
+DATA_JS = "data.js"
+
+
+def _radar_text(blips: list[dict], labels: dict) -> str:
+    """What the radar shows, for screen readers: every plotted session, nearest the centre first."""
+    order = sorted(blips, key=lambda b: (RADAR_RANGE.get(b["state"], 1), b["name"].lower()))
+    items = "".join(f'<li>{e(b["name"])}: {e(labels.get(b["state"], (b["state"],))[0])}</li>' for b in order)
+    return ("<p>Radar, nearest the centre first:</p><ol>" + items + "</ol>") if items else "<p>Radar: no sessions.</p>"
 
 
 def needs_you(s: dict, a: dict) -> bool:
@@ -229,60 +243,93 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
     apps = sorted({str(s.get("app")) for s in sessions if s.get("app")})
     needs_html = "".join(_strip(s, a, theme_name) for s, a in needs) or f'<p class="empty">{w["empty_needs"]}</p>'
     rest_html = "".join(_strip(s, a, theme_name) for s, a in rest) or f'<p class="empty">{w["empty_rest"]}</p>'
+    now_line = (f'<span class="urgent">{now_count} {w["now"]}</span>' if now_count else
+                f'<span class="calm">{w["calm"]}</span>')
+    new_line = f' · <span class="new-n">{new_n} {w["new"]}</span>' if new_n else ''
 
+    # The parts of the page that change between renders. The page swaps in only the ones whose version changed.
+    parts = {
+        "atis": f'States <b>{time.strftime("%H:%M", lt)}</b> · Advice sweep '
+                f'<b>{time.strftime("%H:%M", swept) if swept else "never"}</b> '
+                f'{time.strftime("%a %d %b", swept) if swept else ""} · Next sweep '
+                f'<b>{time.strftime("%a %H:%M", time.localtime(next_at)) if next_at else "—"}</b>',
+        "notam": err_html,
+        "board": f'<div class="board-main"><span class="lbl">{w["needs"]}</span>'
+                 f'<div class="flaps">{_flaps(len(needs))}</div>'
+                 f'<div class="sub">of {len(sessions)} {w["total"]} · {now_line}{new_line}</div>'
+                 f'<div class="sub apps">Sources: {e(", ".join(apps)) or "none"}</div></div>'
+                 f'<ul class="rows">{board_rows}</ul>'
+                 f'<div class="legend"><span class="lbl">{w["legend"]}</span><dl>{legend}</dl></div>',
+        "radar": _radar_text(blips, labels),
+        "needs": f'<div class="bay-head"><h2>Bay 1 · {w["needs"]}</h2><span class="lbl">{len(needs)} {w["strips"]}'
+                 f' · most urgent first</span></div><div class="rack">{needs_html}</div>',
+        "rest": f'<div class="bay-head"><h2>Bay 2 · {w["rest"]}</h2><span class="lbl">{len(rest)} {w["strips"]}</span></div>'
+                f'<div class="rack">{rest_html}</div>',
+    }
+    versions = {k: hashlib.sha256(v.encode()).hexdigest()[:12] for k, v in parts.items()}
+    title = (f"({len(needs)}) " if needs else "") + "Agent Flight Control Center"
     page = TEMPLATE.format(
-        title=(f"({len(needs)}) " if needs else "") + "Agent Flight Control Center",
+        title=title,
         refresh=refresh_s,
         refresh_text="minute" if refresh_s == 60 else f"{refresh_s // 60} minutes" if refresh_s % 60 == 0 else f"{refresh_s} seconds",
-        sector=w["sector"], needs_label=w["needs"], rest_label=w["rest"], strips=w["strips"], on=w["total"],
-        scope=w["scope"], ring=w["ring"], legend_label=w["legend"], legend=legend,
-        live=time.strftime("%H:%M", lt),
-        checked=time.strftime("%H:%M", swept) if swept else "never",
-        checked_day=time.strftime("%a %d %b", swept) if swept else "",
-        next_check=time.strftime("%a %H:%M", time.localtime(next_at)) if next_at else "—",
-        needs_flaps=_flaps(len(needs)),
-        now_line=(f'<span class="urgent">{now_count} {w["now"]}</span>' if now_count else
-                  f'<span class="calm">{w["calm"]}</span>'),
-        total=len(sessions),
-        new_line=(f' · <span class="new-n">{new_n} {w["new"]}</span>' if new_n else ''),
-        apps=e(", ".join(apps)) or "none",
-        board_rows=board_rows,
-        notam=err_html,
-        needs=needs_html,
-        needs_n=len(needs),
-        rest=rest_html,
-        rest_n=len(rest),
+        sector=w["sector"], scope=w["scope"], ring=w["ring"],
+        light=LIGHT_VARS, data_js=DATA_JS, radar_range=json.dumps(RADAR_RANGE),
         blips=json.dumps(blips).replace("</", "<\\/"),
+        **parts, **{f"v_{k}": v for k, v in versions.items()},
     )
-    tmp = f"{out_path}.{os.getpid()}.tmp"  # the sweep and the menu bar tick may write at the same time
-    with open(tmp, "w") as fh:
-        fh.write(page)
-    os.replace(tmp, out_path)
+    data = "window.afccData && afccData(" + json.dumps(
+        {"title": title, "v": versions, "parts": parts, "blips": blips}).replace("</", "<\\/") + ");\n"
+    _write(os.path.join(os.path.dirname(out_path), DATA_JS), data)
+    _write(out_path, page)
 
+
+def _write(path: str, text: str) -> None:
+    tmp = f"{path}.{os.getpid()}.tmp"  # the sweep and the menu bar tick may write at the same time
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+# The light console: used when the system is light (unless the toggle says dark), when the toggle says light,
+# and for printing. Paper strips and state colours stay the same in both looks.
+LIGHT_VARS = """color-scheme: light;
+  --console: #eef1f4; --panel: #ffffff; --bezel: #c5cdd6; --ink: #1c232b; --muted: #55606c; --rack: #dde2e8;
+  --paper: #f6f0de; --paper-2: #ede4ca; --clock: #1c232b; --accent: #1c232b;
+  --phosphor: #2f8a64; --phosphor-dim: #a9c9ba; --scope-bg: #f3f6f4; --scope-ink: #17362a;"""
 
 TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="{refresh}">
+<noscript><meta http-equiv="refresh" content="{refresh}"></noscript>
 <title>{title}</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=B612:wght@400;700&family=B612+Mono:wght@400;700&display=swap">
+<script>try {{ var t = localStorage.getItem("afcc-theme");
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; }} catch (e) {{}}</script>
 <style>
 /* Layout: a controller's console. Top: ident, clock, counter, status board with its legend, radar.
    Below: two bays (need you / other sessions) of paper strips, one per session.
-   Deliberately one look: dark console, buff paper strips, coloured strip holders. */
+   Two looks, dark and light console, both with buff paper strips and coloured strip holders. The page follows
+   the system setting; the header toggle overrides it. System fonts only: the page loads nothing from the network. */
 :root {{
   color-scheme: dark;
-  --console: #1c232b; --panel: #252e38; --bezel: #36414e; --ink: #d8dde3; --muted: #8995a3;
+  --console: #1c232b; --panel: #252e38; --bezel: #36414e; --ink: #d8dde3; --muted: #8995a3; --rack: #151a20;
   --paper: #ede5d0; --paper-2: #e3d9bf; --paper-ink: #24211b; --paper-muted: #6e6552; --paper-rule: #b8ab8b;
-  --flap-bg: #101418; --flap-ink: #f2ebd7; --phosphor: #86c9ac; --phosphor-dim: #3c6a58; --link: #2a4f9e;
+  --flap-bg: #101418; --flap-ink: #f2ebd7; --clock: #f2ebd7; --accent: #f2ebd7; --link: #2a4f9e;
+  --phosphor: #86c9ac; --phosphor-dim: #3c6a58; --scope-bg: #0f1513; --scope-ink: #d9efe4;
   --blocked: #d84a43; --question: #e8912d; --ready: #3d9c5e; --stalled: #cfa628; --your_turn: #4277cc;
   --working: #8a96a5; --dormant: #5c6773; --ended: #4d5661; --not_found: #3f4751;
-  --font-ui: "B612", "Helvetica Neue", Arial, sans-serif;
-  --font-mono: "B612 Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --font-ui: "B612", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "B612 Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }}
+@media (prefers-color-scheme: light) {{ :root:not([data-theme="dark"]) {{ {light} }} }}
+:root[data-theme="light"] {{ {light} }}
+@media print {{
+  :root, :root[data-theme] {{ {light} }}
+  .theme-btn {{ display: none; }}
+}}
+.sr-only {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; border: 0; }}
 * {{ box-sizing: border-box; }}
 html {{ background: var(--console); }}
 body {{ margin: 0; background: var(--console); color: var(--ink); font: 14px/1.45 var(--font-ui); }}
@@ -297,9 +344,13 @@ body {{ margin: 0; background: var(--console); color: var(--ink); font: 14px/1.4
 h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); letter-spacing: .01em; text-wrap: balance; }}
 .atis {{ margin-top: 6px; font: 12px var(--font-mono); color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }}
 .atis b {{ color: var(--ink); font-weight: 700; }}
-.clock {{ font: 700 clamp(28px, 4vw, 40px)/1 var(--font-mono); color: var(--flap-ink); font-variant-numeric: tabular-nums;
+.clock {{ font: 700 clamp(28px, 4vw, 40px)/1 var(--font-mono); color: var(--clock); font-variant-numeric: tabular-nums;
   letter-spacing: .04em; text-align: right; }}
 .clock small {{ display: block; font: 11px var(--font-mono); color: var(--muted); letter-spacing: .18em; margin-top: 6px; }}
+button.theme-btn {{ margin-top: 8px; font: 700 11px var(--font-mono); letter-spacing: .08em; text-transform: uppercase;
+  color: var(--ink); background: var(--panel); border: 1px solid var(--bezel); border-radius: 3px; padding: 3px 9px; cursor: pointer; }}
+button.theme-btn:hover {{ border-color: var(--muted); }}
+.notams {{ display: contents; }}
 
 /* console: board + radar */
 .console {{ display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 300px); gap: 18px; }}
@@ -338,7 +389,7 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 .bay-head {{ display: flex; align-items: baseline; gap: 12px; border-bottom: 1px solid var(--bezel); padding-bottom: 6px; }}
 .bay-head h2 {{ margin: 0; font: 700 13px var(--font-mono); letter-spacing: .16em; text-transform: uppercase; }}
 .bay-head .lbl {{ margin-left: auto; }}
-.rack {{ display: grid; gap: 8px; padding: 10px; background: #151a20; border-radius: 6px; border: 1px solid var(--bezel); }}
+.rack {{ display: grid; gap: 8px; padding: 10px; background: var(--rack); border-radius: 6px; border: 1px solid var(--bezel); }}
 .empty {{ margin: 0; padding: 14px; color: var(--muted); font-family: var(--font-mono); font-size: 13px; }}
 
 .strip {{ display: grid; grid-template-columns: 236px minmax(0, 1fr) 150px; grid-template-areas: "call main time" "log log log";
@@ -355,7 +406,7 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 .app {{ font: 11px var(--font-mono); color: var(--paper-muted); letter-spacing: .04em; }}
 .new {{ margin-left: 8px; font: 700 10px var(--font-mono); letter-spacing: .12em; text-transform: uppercase; vertical-align: 2px;
   background: var(--paper-ink); color: var(--paper); padding: 1px 5px; border-radius: 2px; }}
-.new-n {{ color: var(--flap-ink); font-weight: 700; }}
+.new-n {{ color: var(--accent); font-weight: 700; }}
 .board-main .apps {{ margin-top: 4px; }}
 .route {{ font: 12px var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
 .phase {{ font: 700 11px var(--font-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--c-ink, var(--paper-ink));
@@ -422,49 +473,38 @@ footer code {{ background: var(--panel); }}
     <div>
       <div class="fac">AFCC · {sector}</div>
       <h1>Agent Flight Control Center</h1>
-      <div class="atis">States <b>{live}</b> · Advice sweep <b>{checked}</b> {checked_day} · Next sweep <b>{next_check}</b></div>
+      <div class="atis" data-live="atis" data-v="{v_atis}">{atis}</div>
     </div>
-    <div class="clock"><span id="clock">--:--:--</span><small>Local time</small></div>
+    <div class="clock"><span id="clock" aria-hidden="true">--:--:--</span><small>Local time</small>
+      <button type="button" class="theme-btn" id="theme" title="Colour theme: Auto follows the system setting">Theme: Auto</button></div>
   </header>
-  {notam}
+  <div class="notams" role="status" data-live="notam" data-v="{v_notam}">{notam}</div>
   <section class="console">
-    <div class="board">
-      <div class="board-main">
-        <span class="lbl">{needs_label}</span>
-        <div class="flaps">{needs_flaps}</div>
-        <div class="sub">of {total} {on} · {now_line}{new_line}</div>
-        <div class="sub apps">Sources: {apps}</div>
-      </div>
-      <ul class="rows">{board_rows}</ul>
-      <div class="legend"><span class="lbl">{legend_label}</span><dl>{legend}</dl></div>
-    </div>
+    <div class="board" data-live="board" data-v="{v_board}">{board}</div>
     <div class="scope">
       <span class="lbl"><span>{scope}</span><span>{ring}</span></span>
-      <canvas id="radar" width="560" height="560" aria-label="Radar scope: sessions plotted by state, those needing you nearest the centre"></canvas>
+      <canvas id="radar" width="560" height="560" aria-hidden="true"></canvas>
+      <div class="sr-only" data-live="radar" data-v="{v_radar}">{radar}</div>
     </div>
   </section>
-  <section class="bay">
-    <div class="bay-head"><h2>Bay 1 · {needs_label}</h2><span class="lbl">{needs_n} {strips} · most urgent first</span></div>
-    <div class="rack">{needs}</div>
-  </section>
-  <section class="bay other">
-    <div class="bay-head"><h2>Bay 2 · {rest_label}</h2><span class="lbl">{rest_n} {strips}</span></div>
-    <div class="rack">{rest}</div>
-  </section>
+  <section class="bay" data-live="needs" data-v="{v_needs}">{needs}</section>
+  <section class="bay other" data-live="rest" data-v="{v_rest}">{rest}</section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
     comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
-    This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
-    exclude or change sources in <code>sessions.toml</code>.</footer>
+    This page updates in place every {refresh_text}, except while you are selecting text or the tab is hidden.
+    Snooze, mark done or mute a session from its menu bar submenu. Pin, exclude or change sources in
+    <code>sessions.toml</code>.</footer>
 </main>
+<script type="application/json" id="afcc-blips">{blips}</script>
 <script>
 (function () {{
-  var BLIPS = {blips};
-  var RANGE = {{ blocked: .16, question: .26, ready: .34, stalled: .44, your_turn: .5, working: .64, dormant: .82, ended: .92 }};
+  var BLIPS = JSON.parse(document.getElementById("afcc-blips").textContent);
+  var RANGE = {radar_range}, REFRESH = {refresh} * 1000, DATA = "{data_js}";
+  var root = document.documentElement;
   var reduce = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   function pad(n) {{ return String(n).padStart(2, "0"); }}
   function clock() {{ var d = new Date(); document.getElementById("clock").textContent = pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds()); }}
-  clock(); setInterval(clock, 1000);
 
   function ago(ts) {{
     var m = Math.round((Date.now() / 1000 - ts) / 60);
@@ -473,20 +513,22 @@ footer code {{ background: var(--panel); }}
     return Math.round(h / 24) + " days ago";
   }}
   function tick() {{ document.querySelectorAll("time[data-ts]").forEach(function (t) {{ t.textContent = ago(+t.dataset.ts); }}); }}
-  tick(); setInterval(tick, 30000);
 
-  // radar scope
+  // radar scope (drawn for sighted users; the list next to it says the same in words)
   var cv = document.getElementById("radar"), cx = cv.getContext("2d");
-  var css = getComputedStyle(document.documentElement);
+  var css = getComputedStyle(root);
   function col(n) {{ return css.getPropertyValue("--" + n).trim(); }}
-  var W = cv.width, C = W / 2, R = C - 18, sweep = 0;
-  var pts = BLIPS.map(function (b) {{
-    var ang = b.h * Math.PI * 2, r = (RANGE[b.state] || .9) * R;
-    return {{ x: C + Math.cos(ang) * r, y: C + Math.sin(ang) * r, ang: ang, b: b }};
-  }});
+  var W = cv.width, C = W / 2, R = C - 18, sweep = 0, pts = [];
+  function plot(blips) {{
+    pts = blips.map(function (b) {{
+      var ang = b.h * Math.PI * 2, r = (RANGE[b.state] || .9) * R;
+      return {{ x: C + Math.cos(ang) * r, y: C + Math.sin(ang) * r, ang: ang, b: b }};
+    }});
+  }}
+  plot(BLIPS);
   function draw() {{
     cx.clearRect(0, 0, W, W);
-    cx.fillStyle = "#0f1513"; cx.beginPath(); cx.arc(C, C, R + 10, 0, Math.PI * 2); cx.fill();
+    cx.fillStyle = col("scope-bg"); cx.beginPath(); cx.arc(C, C, R + 10, 0, Math.PI * 2); cx.fill();
     cx.strokeStyle = col("phosphor-dim"); cx.lineWidth = 1.2;
     [.25, .5, .75, 1].forEach(function (f) {{ cx.beginPath(); cx.arc(C, C, R * f, 0, Math.PI * 2); cx.stroke(); }});
     cx.beginPath(); cx.moveTo(C - R, C); cx.lineTo(C + R, C); cx.moveTo(C, C - R); cx.lineTo(C, C + R); cx.stroke();
@@ -501,7 +543,7 @@ footer code {{ background: var(--panel); }}
     // field
     cx.fillStyle = col("phosphor"); cx.fillRect(C - 3, C - 3, 6, 6);
     // blips with data blocks
-    cx.font = "bold 17px 'B612 Mono', monospace"; cx.textBaseline = "middle";
+    cx.font = "bold 17px " + (col("font-mono") || "monospace"); cx.textBaseline = "middle";
     var placed = [];
     pts.forEach(function (p) {{
       var c = col(p.b.state) || col("phosphor");
@@ -518,22 +560,102 @@ footer code {{ background: var(--panel); }}
       }}
       placed.push({{ x: right ? tx : tx - w, y: ly, w: w }});
       cx.strokeStyle = c; cx.lineWidth = 1; cx.beginPath(); cx.moveTo(p.x + (right ? 6 : -6), p.y); cx.lineTo(tx, ly + 2); cx.stroke();
-      cx.textAlign = right ? "left" : "right"; cx.fillStyle = "#d9efe4";
+      cx.textAlign = right ? "left" : "right"; cx.fillStyle = col("scope-ink");
       cx.fillText(label, tx + (right ? 3 : -3), ly);
     }});
   }}
-  function loop() {{ sweep = (sweep + 0.012) % (Math.PI * 2); draw(); requestAnimationFrame(loop); }}
+  var raf = 0;
+  function loop() {{ sweep = (sweep + 0.012) % (Math.PI * 2); draw(); raf = requestAnimationFrame(loop); }}
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(draw);
-  draw(); if (!reduce) requestAnimationFrame(loop);
+  draw();
 
-  // keep open flight logs open across the auto-reload
+  // keep open details open across a manual reload
   var KEY = "afcc-open";
-  try {{ JSON.parse(sessionStorage.getItem(KEY) || "[]").forEach(function (k) {{
-    var d = document.querySelector('details[data-key="' + CSS.escape(k) + '"]'); if (d) d.open = true; }}); }} catch (e) {{}}
+  function openKeys() {{ return [].slice.call(document.querySelectorAll("details[open][data-key]")).map(function (d) {{ return d.dataset.key; }}); }}
+  function reopen(keys) {{ keys.forEach(function (k) {{
+    var d = document.querySelector('details[data-key="' + CSS.escape(k) + '"]'); if (d) d.open = true; }}); }}
+  try {{ reopen(JSON.parse(sessionStorage.getItem(KEY) || "[]")); }} catch (e) {{}}
   document.addEventListener("toggle", function () {{
-    var open = [].slice.call(document.querySelectorAll("details[open]")).map(function (d) {{ return d.dataset.key; }});
-    try {{ sessionStorage.setItem(KEY, JSON.stringify(open)); }} catch (e) {{}}
+    try {{ sessionStorage.setItem(KEY, JSON.stringify(openKeys())); }} catch (e) {{}}
   }}, true);
+
+  // Live data: swap in the parts of the page that changed, never while text is selected.
+  var pending = null, lastPoll = Date.now();
+  function selecting() {{ var s = window.getSelection && getSelection(); return !!s && !s.isCollapsed && String(s) !== ""; }}
+  function apply(d) {{
+    if (selecting()) {{ pending = d; return; }}
+    pending = null;
+    if (d.title) document.title = d.title;
+    var open = openKeys(), scroll = [], a = document.activeElement, focus = null;
+    document.querySelectorAll("details[open][data-key] .excerpt").forEach(function (x) {{
+      var det = x.closest("details");
+      if (x.scrollTop) scroll.push([det.dataset.key, [].indexOf.call(det.querySelectorAll(".excerpt"), x), x.scrollTop]); }});
+    if (a && a.closest && a.closest("details[data-key]") && (a.matches("summary") || a.matches("button.copy")))
+      focus = [a.closest("details[data-key]").dataset.key, a.matches("summary") ? "summary" : "button.copy"];
+    var changed = false;
+    Object.keys(d.v || {{}}).forEach(function (k) {{
+      var el = document.querySelector('[data-live="' + k + '"]');
+      if (!el || el.dataset.v === d.v[k] || d.parts[k] == null) return;
+      el.innerHTML = d.parts[k]; el.dataset.v = d.v[k]; changed = true;
+    }});
+    if (!changed) return;
+    reopen(open);
+    scroll.forEach(function (s) {{
+      var det = document.querySelector('details[data-key="' + CSS.escape(s[0]) + '"]');
+      var x = det && det.querySelectorAll(".excerpt")[s[1]]; if (x) x.scrollTop = s[2]; }});
+    if (focus) {{ var f = document.querySelector('details[data-key="' + CSS.escape(focus[0]) + '"] ' + focus[1]);
+      if (f) f.focus({{ preventScroll: true }}); }}
+    if (d.blips) plot(d.blips);
+    tick(); draw();
+  }}
+  window.afccData = apply;
+  document.addEventListener("selectionchange", function () {{ if (pending && !selecting()) apply(pending); }});
+  function poll() {{
+    if (document.hidden) return;
+    lastPoll = Date.now();
+    if (location.protocol === "file:") {{  // fetch() can't read file:// pages; a script tag can
+      var s = document.createElement("script");
+      s.src = DATA + "?" + lastPoll;
+      s.onload = function () {{ s.remove(); }};
+      s.onerror = function () {{ s.remove(); if (!selecting()) location.reload(); }};
+      document.head.appendChild(s);
+      return;
+    }}
+    fetch(location.href, {{ cache: "no-store" }}).then(function (r) {{ return r.ok ? r.text() : Promise.reject(r.status); }}).then(function (t) {{
+      var doc = new DOMParser().parseFromString(t, "text/html"), d = {{ title: doc.title, v: {{}}, parts: {{}} }};
+      doc.querySelectorAll("[data-live]").forEach(function (el) {{ d.v[el.dataset.live] = el.dataset.v; d.parts[el.dataset.live] = el.innerHTML; }});
+      var b = doc.getElementById("afcc-blips"); if (b) d.blips = JSON.parse(b.textContent);
+      apply(d);
+    }}).catch(function () {{}});
+  }}
+
+  // Timers and the radar sweep run only while the tab is visible.
+  var timers = [];
+  function stop() {{ timers.forEach(clearInterval); timers = []; if (raf) cancelAnimationFrame(raf); raf = 0; }}
+  function start() {{
+    stop(); clock(); tick();
+    timers.push(setInterval(clock, 1000), setInterval(tick, 30000), setInterval(poll, REFRESH));
+    if (!reduce) raf = requestAnimationFrame(loop);
+  }}
+  document.addEventListener("visibilitychange", function () {{
+    if (document.hidden) {{ stop(); return; }}
+    start(); if (Date.now() - lastPoll >= REFRESH) poll();
+  }});
+  if (!document.hidden) start();
+
+  // Theme: Auto follows the system; Light and Dark override it and are remembered.
+  var btn = document.getElementById("theme"), NAMES = {{ auto: "Auto", light: "Light", dark: "Dark" }};
+  function current() {{ return root.dataset.theme || "auto"; }}
+  function showTheme() {{ btn.textContent = "Theme: " + NAMES[current()]; }}
+  btn.addEventListener("click", function () {{
+    var order = ["auto", "light", "dark"], t = order[(order.indexOf(current()) + 1) % order.length];
+    if (t === "auto") delete root.dataset.theme; else root.dataset.theme = t;
+    try {{ localStorage.setItem("afcc-theme", t); }} catch (e) {{}}
+    showTheme(); draw();
+  }});
+  if (window.matchMedia) {{ var mq = matchMedia("(prefers-color-scheme: light)");
+    if (mq.addEventListener) mq.addEventListener("change", draw); }}
+  showTheme();
 
   document.addEventListener("click", function (ev) {{
     var b = ev.target.closest("button.copy"); if (!b) return;
