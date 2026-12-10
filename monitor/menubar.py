@@ -122,7 +122,7 @@ def write_page(sessions: list[dict], advice: dict, latest: dict, now: float) -> 
     """Re-render the dashboard with the live states, so it matches the menu within a minute."""
     os.makedirs(os.path.dirname(DASHBOARD), exist_ok=True)
     render.render(sessions, advice, DASHBOARD, error=latest.get("error"), notices=latest.get("notices"),
-                  checked_at=latest.get("checked_at"), live_at=now,
+                  checked_at=latest.get("checked_at"), live_at=now, advice_cost=latest.get("advice_cost"),
                   next_at=render.next_check(now, run_mod.HOURS, run_mod.WEEKDAYS), theme_name=_theme())
 
 
@@ -185,9 +185,7 @@ def advise_now(keys: list[str]) -> None:
         todo = [s for s in sessions if s["key"] in keys]
         if not todo:
             return
-        settings = _config().get("monitor", {})
-        fresh, error = advise_mod.advise(todo, advice, model=settings.get("model", "sonnet"),
-                                         timeout=int(settings.get("advice_timeout_s", 300)))
+        fresh, error, cost = advise_mod.advise(todo, advice, **advise_mod.options(_config().get("monitor", {})))
         good = {k: v for k, v in fresh.items() if not v.get("stale")}
         if good:
             advise_mod.save_cache(os.path.join(STATE_DIR, "advice.json"), good)
@@ -195,7 +193,7 @@ def advise_now(keys: list[str]) -> None:
         sessions, advice, latest = snapshot()
         write_page(sessions, advice, latest, time.time())
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} advice for {len(good)} of {len(todo)} sessions that need you "
-              f"in {time.time() - started:.0f}s" + (f"; advice error: {error}" if error else ""))
+              f"in {time.time() - started:.0f}s; {render.cost_text(cost)}" + (f"; advice error: {error}" if error else ""))
 
 
 def line(text: str, **params) -> str:
