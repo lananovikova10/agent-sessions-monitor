@@ -100,7 +100,7 @@ class LiveTick(unittest.TestCase):
             with open(os.path.join(self.state, "advice.json")) as fh:
                 return sessions, json.load(fh), {}
         with mock.patch.object(menubar, "snapshot", snapshot), \
-                mock.patch.object(menubar.advise_mod, "advise", lambda todo, cache, **kw: (fresh, None)), \
+                mock.patch.object(menubar.advise_mod, "advise", lambda todo, cache, **kw: (fresh, None, {"usd": 0.01, "calls": 1})), \
                 mock.patch("sys.stdout"):
             menubar.advise_now(["a"])
         self.assertEqual(len(reads), 2)  # states are read again after the advice call

@@ -80,24 +80,26 @@ def main() -> int:
 
     cache_path = os.path.join(STATE_DIR, "advice.json")
     cache = {} if args.force else _load_json(cache_path, {})
-    error = None
+    error, cost = None, None
     if args.no_ai:
         advice = {k: v for k, v in cache.items()}
     else:
-        advice, error = advise_mod.advise(sessions, cache, model=settings.get("model", "sonnet"),
-                                          timeout=int(settings.get("advice_timeout_s", 300)))
+        advice, error, cost = advise_mod.advise(sessions, cache, **advise_mod.options(settings))
         advise_mod.save_cache(cache_path, advice)
 
     _save_json(os.path.join(STATE_DIR, "latest.json"),
-               {"checked_at": started, "error": error, "notices": notices, "sessions": sessions, "advice": advice})
+               {"checked_at": started, "error": error, "advice_cost": cost, "notices": notices, "sessions": sessions,
+                "advice": advice})
     render_mod.render(sessions, advice, DASHBOARD, error=error, notices=notices, checked_at=started,
-                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS), theme_name=settings.get("theme"))
+                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS), theme_name=settings.get("theme"),
+                      advice_cost=cost)
 
     needs = [s["name"] for s in sessions if render_mod.needs_you(s, advice.get(s["key"], {}))]
     new = [s["name"] for s in sessions if s.get("is_new")]
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} checked {len(sessions)} sessions in {time.time() - started:.0f}s; "
           f"new: {', '.join(new) or 'none'}; "
-          f"needs you: {', '.join(needs) or 'none'}" + (f"; advice error: {error}" if error else ""))
+          f"needs you: {', '.join(needs) or 'none'}" + (f"; {render_mod.cost_text(cost)}" if cost else "")
+          + (f"; advice error: {error}" if error else ""))
     return 0
 
 

@@ -129,7 +129,8 @@ def _strip(s: dict, a: dict, theme_name: str | None = None) -> str:
         stale = '<span class="stale">advice is from before the latest activity</span>'
         headline, needed = s.get("reason") or "", ""
     else:
-        stale = '<span class="stale">advice not refreshed this sweep</span>' if a.get("stale") else ""
+        stale = (f'<span class="stale" title="{e(a.get("error") or "")}">advice not refreshed this sweep</span>'
+                 if a.get("stale") else "")
         headline, needed = a.get("headline") or s.get("reason") or "", a.get("needed_from_you") or ""
     instr = ('<ol class="instr">' + "".join(f"<li><span>{_inline(x)}</span></li>" for x in steps) + "</ol>") if steps else ""
     return f"""
@@ -182,6 +183,17 @@ def needs_you(s: dict, a: dict) -> bool:
     return s["state"] in RULE_NEEDS_YOU
 
 
+def cost_text(cost: dict | None) -> str:
+    """The advice step's cost, as in the logs and the page's footer: "advice cost $0.042 in 3 model calls"."""
+    if not cost:
+        return ""
+    calls, usd = int(cost.get("calls") or 0), float(cost.get("usd") or 0)
+    if not calls:
+        return "advice cost $0: all advice was cached"
+    amount = f"${usd:.2f}" if usd >= 1 else f"${usd:.3f}"
+    return f"advice cost {amount} in {calls} model call{'s' if calls != 1 else ''}"
+
+
 def next_check(now: float, hours: range, weekdays: set[int]) -> float:
     t = time.localtime(now)
     base = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, 0, 0, 0, 0, -1))
@@ -195,9 +207,10 @@ def next_check(now: float, hours: range, weekdays: set[int]) -> float:
 
 def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | None = None, notices: list[str] | None = None,
            checked_at: float | None = None, next_at: float | None = None, live_at: float | None = None,
-           refresh_s: int = 60, theme_name: str | None = None) -> None:
+           refresh_s: int = 60, theme_name: str | None = None, advice_cost: dict | None = None) -> None:
     """Write the page. checked_at: the sweep the advice comes from (None: never); live_at: when the states
-    were read (the menu bar's minute tick), defaulting to the sweep. theme_name: "plain" (default) or "aviation"."""
+    were read (the menu bar's minute tick), defaulting to the sweep. theme_name: "plain" (default) or "aviation".
+    advice_cost: what that sweep's advice step cost (see cost_text), shown in the footer."""
     labels, w = theme(theme_name)
     live_at = live_at or checked_at or time.time()
     needs, rest = [], []
@@ -223,7 +236,8 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
               "h": int(hashlib.sha256(s["key"].encode()).hexdigest()[:8], 16) / 0xFFFFFFFF}
              for s in sessions if s["state"] != "not_found"]
 
-    msgs = ([f"Advice wasn't refreshed on this sweep: {error[:400]}"] if error else []) + list(notices or [])
+    msgs = ([f"Not all advice was refreshed on this sweep: {error[:400]}"] if error else []) + list(notices or [])
+    cost = cost_text(advice_cost)
     err_html = "".join(f'<div class="notam"><b>{w["notice"]}</b> {_inline(m)}</div>' for m in msgs)
     new_n = sum(1 for s in sessions if s.get("is_new"))
     apps = sorted({str(s.get("app")) for s in sessions if s.get("app")})
@@ -253,6 +267,7 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
         rest=rest_html,
         rest_n=len(rest),
         blips=json.dumps(blips).replace("</", "<\\/"),
+        cost_line=f' <span class="cost">Last sweep: {e(cost)}.</span>' if cost else "",
     )
     tmp = f"{out_path}.{os.getpid()}.tmp"  # the sweep and the menu bar tick may write at the same time
     with open(tmp, "w") as fh:
@@ -454,7 +469,7 @@ footer code {{ background: var(--panel); }}
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
     comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
     This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
-    exclude or change sources in <code>sessions.toml</code>.</footer>
+    exclude or change sources, or keep folders out of the AI step, in <code>sessions.toml</code>.{cost_line}</footer>
 </main>
 <script>
 (function () {{

@@ -66,6 +66,25 @@ class Render(unittest.TestCase):
         self.assertIn("Pick a database", page)
         self.assertNotIn("advice is from before", page)
 
+    def test_footer_shows_the_last_sweeps_cost(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "index.html")
+            render.render([], {}, out, checked_at=1_800_000_000, advice_cost={"usd": 0.0421, "calls": 3})
+            with open(out) as fh:
+                page = fh.read()
+        self.assertIn("Last sweep: advice cost $0.042 in 3 model calls.", page)
+        self.assertNotIn("Last sweep:", self.render([]))  # no AI step, no cost line
+
+    def test_cost_text(self):
+        self.assertEqual(render.cost_text(None), "")
+        self.assertEqual(render.cost_text({"usd": 0, "calls": 0}), "advice cost $0: all advice was cached")
+        self.assertEqual(render.cost_text({"usd": 1.234, "calls": 1}), "advice cost $1.23 in 1 model call")
+
+    def test_stale_advice_carries_its_error(self):
+        advice = {"a": {"fingerprint": "fa", "headline": "Old demo advice", "stale": True, "error": "timed out"}}
+        page = self.render([strip("a", "question")], advice)
+        self.assertIn('<span class="stale" title="timed out">advice not refreshed this sweep</span>', page)
+
     def test_plain_labels_by_default(self):
         page = self.render([strip("a", "blocked"), strip("b", "ended"), strip("c", "not_found"), strip("d", "dormant")])
         for label in ("Blocked: needs approval", "Can&#x27;t read", "Idle 2+ days", "Ended"):
