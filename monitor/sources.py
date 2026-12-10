@@ -14,7 +14,10 @@ import re
 import shutil
 import subprocess
 import time
+from collections import Counter
 from datetime import datetime
+
+import factcache
 
 HOME = os.path.expanduser("~")
 CLAUDE_DIR = os.path.join(HOME, ".claude")
@@ -197,8 +200,7 @@ def _codex_meta(thread_id: str, rollouts: list[str] | None = None, cache=None) -
 def _codex_first_meta(path: str) -> dict:
     try:
         if path.endswith(".zst"):
-            from compression import zstd
-            with zstd.open(path, "rt", errors="replace") as fh:
+            with factcache.open_zstd(path) as fh:  # before 3.14: no metadata; collect says why it can't be read
                 first = fh.readline()
         else:
             with open(path, errors="replace") as fh:
@@ -220,10 +222,22 @@ AIR_STATE = [  # (substring of Air status, monitor state)
 ]
 
 
-def discover_air(window_s: float, timeout: int = 60) -> tuple[list[dict], str | None]:
-    """Air cloud tasks via `aircli --json cloud list`. Returns (entries with facts pre-filled, notice)."""
+AIR_LIST_KEYS = ("tasks", "items", "data", "sessions", "results")
+AIR_UNREAD = "Air cloud tasks couldn't be read: the Air CLI's reply {what}, which the monitor doesn't know yet."
+
+
+def aircli_path() -> str | None:
     exe = shutil.which("aircli") or os.path.join(HOME, ".local", "bin", "aircli")
-    if not os.path.exists(exe):
+    return exe if os.path.exists(exe) else None
+
+
+def discover_air(window_s: float, timeout: int = 60) -> tuple[list[dict], str | None]:
+    """Air cloud tasks via `aircli --json cloud list`. Returns (entries with facts pre-filled, notice).
+
+    The reader guesses common field names; a reply it can't place gives a notice naming the fields it saw,
+    rather than no tasks and no word."""
+    exe = aircli_path()
+    if not exe:
         return [], None
     try:
         proc = subprocess.run([exe, "--json", "cloud", "list", "--all", "--status", "--limit", "100"],
@@ -237,7 +251,15 @@ def discover_air(window_s: float, timeout: int = 60) -> tuple[list[dict], str | 
             return [], "Air cloud tasks are off the scope: the Air CLI sign-in expired. Run `aircli login` to bring them back."
         return [], f"Air cloud tasks couldn't be read: {msg[:200]}"
     items = data if isinstance(data, list) else next(
-        (data.get(k) for k in ("tasks", "items", "data", "sessions", "results") if isinstance(data, dict) and isinstance(data.get(k), list)), [])
+        (data.get(k) for k in AIR_LIST_KEYS if isinstance(data, dict) and isinstance(data.get(k), list)), None)
+    if items is None:
+        if isinstance(data, dict) and data:
+            return [], AIR_UNREAD.format(what=f"has no task list (fields: {', '.join(sorted(map(str, data))[:12])})")
+        items = []
+    dicts = [it for it in items if isinstance(it, dict)]
+    if dicts and not any(it.get("id") or it.get("taskId") or it.get("task_id") for it in dicts):
+        fields = sorted({str(k) for it in dicts for k in it})
+        return [], AIR_UNREAD.format(what=f"lists {len(dicts)} tasks without an id (fields: {', '.join(fields[:12])})")
     now, out = time.time(), []
     for it in items:
         if not isinstance(it, dict):
@@ -384,6 +406,47 @@ def _file_messages(kind: str, path: str) -> dict:
         if os.path.exists(root):
             cwd = open(root).read().strip()
     return _summary(msgs, cwd, title)
+
+
+# --------------------------------------------------------------------------- what each source found
+
+SOURCE_LABELS = {"claude": "Claude Code", "codex": "Codex", "air": "Air cloud", "junie": "Junie",
+                 "factory": "Factory Droid", "gemini": "Gemini CLI", "cursor": "Cursor CLI"}
+
+
+def _installed(kind: str) -> bool:
+    if kind == "air":
+        return aircli_path() is not None
+    return os.path.isdir({"claude": CLAUDE_DIR, "codex": CODEX_DIR, "junie": JUNIE_DIR, "factory": FACTORY_DIR,
+                          "gemini": GEMINI_DIR, "cursor": CURSOR_DIR}[kind])
+
+
+def source_report(cfg: dict, sessions: list[dict], notices: list[str] | None = None) -> list[dict]:
+    """Per source: {"source", "label", "status" (ok | off | missing | error), "count", "unreadable", "detail"},
+    from one sweep's sessions and notices. Shown on the first-run page and by ./afcc doctor."""
+    d = cfg.get("discover", {})
+    on = d.get("sources", list(ALL_SOURCES)) if d.get("enabled", True) else []
+    days = d.get("active_days", 3)
+    counts = Counter(s.get("kind") for s in sessions)
+    unreadable = Counter(s.get("kind") for s in sessions if s.get("state") == "not_found")
+    air_note = next((n for n in notices or [] if n.startswith("Air cloud")), None)
+    out = []
+    for k in ALL_SOURCES:
+        n, bad = counts.get(k, 0), unreadable.get(k, 0)
+        if k not in on:
+            status, detail = "off", "turned off in sessions.toml ([discover] sources)"
+        elif k == "air" and air_note:
+            status, detail = "error", air_note
+        elif not n and not _installed(k):
+            status, detail = "missing", "not on this Mac" if k != "air" else "Air CLI (aircli) not installed"
+        else:
+            status = "ok"
+            detail = f"{n} session{'s' if n != 1 else ''} running or active in the last {float(days):g} days"
+            if bad:
+                detail += f", {bad} can't be read"
+        out.append({"source": k, "label": SOURCE_LABELS[k], "status": status, "count": n, "unreadable": bad,
+                    "detail": detail})
+    return out
 
 
 # --------------------------------------------------------------------------- entry point

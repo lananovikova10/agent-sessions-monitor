@@ -20,6 +20,13 @@ collapse_repeats = true
 # Finished headless runs (`claude -p`, SDK scripts) are skipped; set true to include them.
 include_headless = false
 
+# When the advice sweep runs. ./install.sh puts it into launchd and the page shows the next sweep from it:
+# run ./install.sh again after changing it. Days: mon tue wed thu fri sat sun.
+[schedule]
+days = ["mon", "tue", "wed", "thu", "fri"]
+first_hour = 9      # first sweep at 09:00
+last_hour = 20      # last sweep at 20:00, hourly in between
+
 # [monitor]
 # model = "sonnet"           # model for next-step advice
 # advice_timeout_s = 300     # per model call

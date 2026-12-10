@@ -208,12 +208,27 @@ def next_check(now: float, hours: range, weekdays: set[int]) -> float:
     return now
 
 
+def _first_run(report: list[dict] | None) -> str:
+    """The first sweep's panel: what each source found, and where to look when something is missing."""
+    if not report:
+        return ""
+    rows = "".join(f'<li class="f-{e(str(r.get("status")))}"><span class="lamp"></span><b>{e(str(r.get("label")))}</b>'
+                   f'<span>{_inline(str(r.get("detail") or ""))}</span></li>' for r in report)
+    return ('<section class="firstrun" aria-label="First sweep"><div class="bay-head"><h2>First sweep · what each '
+            'source found</h2><span class="lbl">shown until the next sweep</span></div>'
+            f'<ul class="found">{rows}</ul><p>Something missing or wrong? Run <code>./afcc doctor</code> in the '
+            'monitor\'s folder. It checks Python, the <code>claude</code> sign-in, <code>aircli login</code>, the '
+            'schedule and the sources, and says what to fix.</p></section>')
+
+
 def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | None = None, notices: list[str] | None = None,
            checked_at: float | None = None, next_at: float | None = None, live_at: float | None = None,
-           refresh_s: int = 60, theme_name: str | None = None, advice_cost: dict | None = None) -> None:
+           refresh_s: int = 60, theme_name: str | None = None, advice_cost: dict | None = None,
+           schedule_text: str = "hourly 09:00–20:00, Monday–Friday", first_run: list[dict] | None = None) -> None:
     """Write the page. checked_at: the sweep the advice comes from (None: never); live_at: when the states
     were read (the menu bar's minute tick), defaulting to the sweep. theme_name: "plain" (default) or "aviation".
-    advice_cost: what that sweep's advice step cost (see cost_text), shown in the footer."""
+    advice_cost: what that sweep's advice step cost (see cost_text), shown in the footer. schedule_text: when
+    sweeps run (schedule.describe). first_run: sources.source_report() of the first sweep, shown as a panel."""
     labels, w = theme(theme_name)
     live_at = live_at or checked_at or time.time()
     needs, rest = [], []
@@ -264,7 +279,8 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
         new_line=(f' · <span class="new-n">{new_n} {w["new"]}</span>' if new_n else ''),
         apps=e(", ".join(apps)) or "none",
         board_rows=board_rows,
-        notam=err_html,
+        notam=err_html + _first_run(first_run),
+        schedule=e(schedule_text),
         needs=needs_html,
         needs_n=len(needs),
         rest=rest_html,
@@ -350,6 +366,12 @@ h1 {{ margin: 4px 0 0; font: 700 clamp(22px, 3.4vw, 32px)/1.1 var(--font-ui); le
 
 .notam {{ background: var(--panel); border: 1px solid var(--stalled); border-radius: 6px; padding: 10px 14px; font-size: 13px; }}
 .notam b {{ font-family: var(--font-mono); color: var(--stalled); margin-right: 8px; letter-spacing: .1em; }}
+.firstrun {{ background: var(--panel); border: 1px solid var(--bezel); border-radius: 6px; padding: 12px 16px; display: grid; gap: 10px; }}
+.firstrun p {{ margin: 0; font-size: 13px; color: var(--muted); }}
+.found {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }}
+.found li {{ display: grid; grid-template-columns: 9px 130px minmax(0, 1fr); gap: 10px; align-items: baseline; font-size: 13px; }}
+.found b {{ font-family: var(--font-mono); }}
+.f-ok {{ --c: var(--ready); }} .f-error {{ --c: var(--blocked); }} .f-missing, .f-off {{ --c: var(--dormant); color: var(--muted); }}
 
 /* strip bays */
 .bay {{ display: grid; gap: 10px; }}
@@ -470,7 +492,7 @@ footer code {{ background: var(--panel); }}
     <div class="rack">{rest}</div>
   </section>
   <footer>Read-only. The center advises; your agents fly. States refresh every minute while the menu bar runs; advice
-    comes from the hourly sweep 09:00–20:00, Monday–Friday, or a few minutes after a session starts needing you.
+    comes from the sweeps ({schedule}), or a few minutes after a session starts needing you.
     This page reloads every {refresh_text}. Snooze, mark done or mute a session from its menu bar submenu. Pin,
     exclude or change sources, or keep folders out of the AI step, in <code>sessions.toml</code>.{cost_line}</footer>
 </main>

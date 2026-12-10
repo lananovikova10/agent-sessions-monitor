@@ -8,15 +8,26 @@ Read-only: it never types into or changes a session.
 
 ## Use
 
+- **Setup check:** `./afcc doctor` checks the Python the scripts use, `sessions.toml` and its schedule, the launchd job and the menu bar plugin, whether the `claude` CLI is there and signed in (`claude auth status`, no model call), the `aircli login`, and how many sessions each source finds. Each problem comes with the command that fixes it; it exits 1 while something needs fixing. It changes nothing.
+- **Python:** 3.11 or newer; 3.14 or newer to read Codex's compressed (`.zst`) logs. The scripts don't use a fixed path: they take the newest Python they find on the PATH, in Homebrew (`/opt/homebrew`, `/usr/local`), pyenv, uv or python.org installs (`./afcc python` shows which). To choose one, set `AFCC_PYTHON` for `./afcc` and `./run.sh`. On an older Python, compressed Codex sessions show as "Can't read" with the reason, and the page says how many.
 - **Dashboard:** open `dashboard/index.html` in a browser and keep the tab open. It reloads every minute, and the tab title shows how many sessions need you.
   - While the menu bar plugin (below) runs, the page is re-rendered every minute with the same live states as the menu, so the two agree within a minute, evenings and weekends included. Without it, the page changes only on sweeps.
 - **Which sessions:** automatic. Every sweep, and every menu bar refresh, discovers running sessions plus anything active in the last 3 days, from every source.
   - New sessions join within a minute (or on the next sweep without the menu bar) and are tagged **New** for about an hour.
   - In `sessions.toml` you can change the window or the sources, pin a session with `[[session]]`, or drop one with `[[exclude]]`. To stop a session counting as needing you for a while, snooze it or mark it done from the menu bar (below).
   - Skipped by default: Yab browser helper agents, finished `claude -p` runs, Codex subagent threads, older runs of recurring automations, and Junie's commit-message helper calls.
-- **Run a check now:** `./run.sh`. Use `--no-ai` for states only, or `--force` to regenerate all advice.
-- **Schedule:** launchd runs a check hourly 09:00–20:00, Monday–Friday. If the Mac was asleep, one catch-up check runs on wake.
-  - `./install.sh` installs or reinstalls the job; `./install.sh --uninstall` removes it.
+- **First sweep:** the page opens with what each source found (sessions, sources not on this Mac, turned off, or failing, such as an expired Air sign-in) until the next sweep.
+- **Run a check now:** `./run.sh` (or `./afcc run`). Use `--no-ai` for states only, or `--force` to regenerate all advice.
+- **Schedule:** launchd runs a check on `[schedule]` in `sessions.toml`, by default hourly 09:00–20:00, Monday–Friday. If the Mac was asleep, one catch-up check runs on wake.
+  - `./install.sh` installs or reinstalls the job from `[schedule]`; run it again after changing the schedule (`./afcc doctor` notices when the job and the file disagree). `./install.sh --uninstall` removes it.
+  - The page's "next sweep" and footer read the same section. A schedule that doesn't parse stops `./install.sh` with the reason; a sweep then uses the default and says why on the page.
+
+```toml
+[schedule]
+days = ["mon", "tue", "wed", "thu", "fri"]   # mon tue wed thu fri sat sun
+first_hour = 9                               # first sweep at 09:00
+last_hour = 20                               # last at 20:00, hourly in between
+```
 - **Logs:** `logs/monitor.log` (sweeps and the menu bar's advice jobs) and `logs/monitor.err.log`.
 
 ## How a check works
@@ -56,7 +67,7 @@ States read in plain words on the page and the menu bar: Blocked: needs approval
 - With the hooks, a command you approved keeps showing "Blocked: needs approval" until it finishes, because Claude Code reports nothing between the approval and the result.
 - A question the agent answers itself ("Why did it fail? Because…") doesn't count as asking you, unless it speaks to you ("Want me to…?") or is followed only by a list of options.
 - Cursor CLI stores only your prompts locally, so its strips can't show the agent's reply.
-- The Air cloud reader handles the CLI's JSON generically and hasn't been tested on real output yet, because the sign-in had expired. Check the first sweep after `aircli login`.
+- The Air cloud reader handles the CLI's JSON generically and hasn't been tested on real output yet, because the sign-in had expired. A reply it can't place (no task list, or tasks without an id) shows as a notice naming the fields it saw, instead of no tasks. Check `./afcc doctor` or the first sweep after `aircli login`.
 - Hermes is left out: its sessions are Telegram chats and cron jobs, not coding sessions.
 - Codex has no per-thread process status. A session counts as "working" while a turn is open in its rollout file.
 
@@ -78,7 +89,7 @@ An airplane icon in the menu bar shows how many sessions are waiting on you. It 
 - **Bottom of the menu:** open the dashboard, run a full sweep with advice now, or refresh.
 - **Freshness:** states refresh every minute and when you open the menu. They're read live and use no AI. Each refresh also re-renders the dashboard with the same states. If a session changed after its advice was written, the menu and the page say the advice is older than its latest activity.
 - **Advice between sweeps:** when a session needs you (blocked, asking, ready, stalled, your turn), its advice is older than its facts, and it has been quiet for 2 minutes, the menu bar starts a background `claude -p` job for that session (at most 5 at once, one job at a time, once per change). The result is merged into `state/advice.json` and the page is re-rendered. Only the plugin's refresh starts these jobs (`afcc.1m.sh` sets `AFCC_MENUBAR=1`; a plugin installed before this needs `./install-menubar.sh` again). Running `menubar.py` directly never does. Turn them off with `live_advice = false`. Advice merged into `state/advice.json` never replaces an entry generated later, so a sweep can't undo a fresher job.
-- **Install:** `./install-menubar.sh` installs SwiftBar with Homebrew if needed and puts `afcc.1m.sh` in SwiftBar's plugin folder. `./install-menubar.sh --uninstall` removes the plugin.
+- **Install:** `./install-menubar.sh` installs SwiftBar with Homebrew if needed and puts `afcc.1m.sh` in SwiftBar's plugin folder. `./install-menubar.sh --uninstall` removes the plugin. The plugin finds Python the same way as the scripts; one installed before that has a fixed Python path and needs `./install-menubar.sh` again (`./afcc doctor` says so). Without a Python 3.11+, the menu shows "!" and points to `./afcc doctor`.
 - **Start at login:** turn on SwiftBar → Preferences → Launch at login.
 
 ## Improvement loop

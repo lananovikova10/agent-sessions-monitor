@@ -15,15 +15,12 @@ import collect as collect_mod  # noqa: E402
 import dismiss as dismiss_mod  # noqa: E402
 import factcache  # noqa: E402
 import render as render_mod  # noqa: E402
+import schedule as schedule_mod  # noqa: E402
 import sources as sources_mod  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATE_DIR = os.path.join(ROOT, "state")
 DASHBOARD = os.path.join(ROOT, "dashboard", "index.html")
-
-# Schedule shown on the page; launchd's plist (install.sh) uses the same values.
-HOURS = range(9, 21)          # 09:00 ... 20:00
-WEEKDAYS = {0, 1, 2, 3, 4}    # Monday ... Friday
 
 
 def _load_json(path: str, default):
@@ -61,10 +58,13 @@ def main() -> int:
     with open(args.config, "rb") as fh:
         cfg = tomllib.load(fh)
     settings = cfg.get("monitor", {})
+    # The same [schedule] launchd got from install.sh, for the page's "next sweep".
+    sched, sched_problem = schedule_mod.load(cfg)
     facts = factcache.FactCache(os.path.join(STATE_DIR, "facts.json"))
     entries, notices = sources_mod.discover(cfg, facts)
     sessions = collect_mod.collect(entries, cfg.get("discover", {}).get("exclude_prompts"), facts)
     facts.save()
+    notices += [n for n in (collect_mod.unreadable_notice(sessions), sched_problem) if n]
 
     # Remember when each session first appeared, so new arrivals get flagged on the page.
     seen_path = os.path.join(STATE_DIR, "seen.json")
@@ -88,12 +88,14 @@ def main() -> int:
         advice, error, cost = advise_mod.advise(sessions, cache, **advise_mod.options(settings))
         advise_mod.save_cache(cache_path, advice)
 
+    # The first sweep shows what each source found, until the next sweep replaces it.
+    first_report = sources_mod.source_report(cfg, sessions, notices) if first_run else None
     _save_json(os.path.join(STATE_DIR, "latest.json"),
                {"checked_at": started, "error": error, "advice_cost": cost, "notices": notices, "sessions": sessions,
-                "advice": advice})
+                "advice": advice, "first_run": first_report})
     render_mod.render(sessions, advice, DASHBOARD, error=error, notices=notices, checked_at=started,
-                      next_at=render_mod.next_check(started, HOURS, WEEKDAYS), theme_name=settings.get("theme"),
-                      advice_cost=cost)
+                      next_at=render_mod.next_check(started, sched.hours, sched.weekdays), theme_name=settings.get("theme"),
+                      advice_cost=cost, schedule_text=schedule_mod.describe(sched), first_run=first_report)
 
     needs = [s["name"] for s in sessions if render_mod.needs_you(s, advice.get(s["key"], {}))]
     new = [s["name"] for s in sessions if s.get("is_new")]
