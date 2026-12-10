@@ -7,6 +7,14 @@
 # <swiftbar.refreshOnOpen>true</swiftbar.refreshOnOpen>
 # SwiftBar runs this every minute (the ".1m" in the name). The monitor lives at AFCC_ROOT.
 AFCC_ROOT="__AFCC_ROOT__"
-export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.pyenv/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export AFCC_MENUBAR=1  # lets the menu start advice jobs; direct runs of menubar.py don't
-exec /opt/homebrew/bin/python3 -I "$AFCC_ROOT/monitor/menubar.py"
+source "$AFCC_ROOT/monitor/find_python.sh"
+if ! PY="$(afcc_python 2>/dev/null)"; then
+  echo "! | sfimage=airplane color=#d84a43"
+  echo "---"
+  echo "No Python 3.11 or newer found"
+  echo "Run ./afcc doctor in $AFCC_ROOT | font=Menlo"
+  exit 0
+fi
+exec "$PY" -I "$AFCC_ROOT/monitor/menubar.py"

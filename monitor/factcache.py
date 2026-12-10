@@ -9,10 +9,35 @@ import copy
 import hashlib
 import json
 import os
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TAIL = 64  # bytes before the saved offset that must still match for a resume
 CHUNK = 4 << 20  # bytes read at a time
+ZSTD_PYTHON = (3, 14)  # compression.zstd joined the standard library in 3.14
+
+
+class ZstdUnavailable(RuntimeError):
+    """A compressed (.zst) log, and this Python can't decompress it."""
+
+
+def zstd_available() -> bool:
+    try:
+        from compression import zstd  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def open_zstd(path: str):
+    """A .zst file opened for reading text. Raises ZstdUnavailable, with what to do, on Python before 3.14."""
+    try:
+        from compression import zstd
+    except ImportError:
+        raise ZstdUnavailable(
+            f"Its log is compressed (.zst), which needs Python {ZSTD_PYTHON[0]}.{ZSTD_PYTHON[1]} or newer to read; "
+            f"the monitor runs Python {sys.version_info[0]}.{sys.version_info[1]}. Run ./afcc doctor.") from None
+    return zstd.open(path, "rt", errors="replace")
 
 
 def code_version() -> str:
@@ -93,9 +118,8 @@ def fold(path: str, kind: str, step, cache: FactCache | None = None) -> dict:
     """
     if path.endswith(".zst"):  # compressed: no byte offsets; reuse only while unchanged
         def whole():
-            from compression import zstd  # stdlib in Python 3.14+
             state: dict = {}
-            with zstd.open(path, "rt", errors="replace") as fh:
+            with open_zstd(path) as fh:
                 for line in fh:
                     step(state, line)
             return state

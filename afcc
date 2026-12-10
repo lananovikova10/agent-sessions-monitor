@@ -1,0 +1,17 @@
+#!/bin/zsh
+# Agent Flight Control Center commands.
+#   ./afcc doctor          check the setup (Python, claude sign-in, aircli login, schedule, sources); changes nothing
+#   ./afcc run [--no-ai]   one check now, like ./run.sh
+#   ./afcc python          print the Python the scripts use
+set -euo pipefail
+cd "$(dirname "$0")"
+export PATH="$HOME/.local/bin:$HOME/.pyenv/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+source monitor/find_python.sh
+cmd="${1:-}"
+[[ $# -gt 0 ]] && shift
+case "$cmd" in
+  doctor) PY="$(afcc_python)"; exec "$PY" -I monitor/doctor.py "$@" ;;
+  run) PY="$(afcc_python)"; exec "$PY" -I monitor/run.py "$@" ;;
+  python) afcc_python ;;
+  *) print -u2 "Usage: ./afcc doctor | run [--no-ai] [--force] | python"; exit 2 ;;
+esac

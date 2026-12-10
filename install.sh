@@ -1,18 +1,25 @@
 #!/bin/zsh
-# Install (or reinstall) the launchd job: hourly 09:00-20:00, Monday-Friday.
-# Uninstall: ./install.sh --uninstall
+# Install (or reinstall) the launchd job on the [schedule] in sessions.toml (default: hourly 09:00-20:00, Monday-Friday).
+# Run it again after changing the schedule. Uninstall: ./install.sh --uninstall
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$PWD"
+export PATH="$HOME/.local/bin:$HOME/.pyenv/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+source monitor/find_python.sh
 LABEL="com.$(id -un | tr 'A-Z' 'a-z' | tr -c 'a-z0-9\n' '-').agent-sessions-monitor"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 
-launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 if [[ "${1:-}" == "--uninstall" ]]; then
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
   rm -f "$PLIST"; echo "Removed $LABEL"; exit 0
 fi
 
+# Both stop here, with the reason, before the old job is touched: no Python 3.11+, or a wrong [schedule].
+PY="$(afcc_python)"
+CALENDAR="$("$PY" -I monitor/schedule.py --launchd)"
+WHEN="$("$PY" -I monitor/schedule.py)"
+launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 mkdir -p "$ROOT/logs" "$HOME/Library/LaunchAgents"
 {
   cat <<XML
@@ -30,11 +37,7 @@ mkdir -p "$ROOT/logs" "$HOME/Library/LaunchAgents"
   <key>StartCalendarInterval</key>
   <array>
 XML
-  for wd in 1 2 3 4 5; do        # launchd: 1=Monday ... 5=Friday
-    for h in {9..20}; do
-      echo "    <dict><key>Weekday</key><integer>$wd</integer><key>Hour</key><integer>$h</integer><key>Minute</key><integer>0</integer></dict>"
-    done
-  done
+  print -r -- "$CALENDAR"
   cat <<XML
   </array>
 </dict>
@@ -44,4 +47,5 @@ XML
 plutil -lint "$PLIST" >/dev/null
 launchctl bootstrap "$DOMAIN" "$PLIST"
 echo "Installed $LABEL -> $PLIST"
-echo "Runs hourly 09:00-20:00 Mon-Fri. Dashboard: $ROOT/dashboard/index.html"
+echo "Runs $WHEN, with $PY. Dashboard: $ROOT/dashboard/index.html"
+echo "Check the setup any time with ./afcc doctor"

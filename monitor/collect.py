@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import time
 from datetime import datetime, timezone
 
@@ -419,6 +420,8 @@ def collect_codex(entry: dict, index: dict[str, dict], cache=None, rollouts: lis
 def classify(s: dict, now: float) -> tuple[str, str]:
     """Return (state, one-line reason). Deterministic; the AI step only adds advice."""
     if not s.get("found"):
+        if s.get("why"):
+            return "not_found", s["why"]
         if s.get("process") == "running":
             return "not_found", "Session is running but keeps no transcript (older Claude Code or helper agent), so it can't be read."
         return "not_found", "No session or transcript found. Check the id in sessions.toml."
@@ -529,6 +532,8 @@ def collect(entries: list[dict], exclude_prompts: list[str] | None = None, cache
         except Exception as exc:  # one broken session must not break the run
             s = {"kind": kind, "key": f"{kind}:{e.get('id') or e.get('name')}", "name": e.get("name") or e.get("id"),
                  "found": False, "error": repr(exc), "app": e.get("app") or kind}
+            if isinstance(exc, factcache.ZstdUnavailable):
+                s["unreadable"], s["why"] = "zstd", str(exc)
         s["state"], s["reason"] = classify(s, now)
         s["fingerprint"] = fingerprint(s)
         for k in ("last_user", "last_assistant"):
@@ -538,8 +543,18 @@ def collect(entries: list[dict], exclude_prompts: list[str] | None = None, cache
     return out
 
 
+def unreadable_notice(sessions: list[dict]) -> str | None:
+    """A page notice when compressed logs couldn't be read for want of Python 3.14, instead of silent "Can't read"s."""
+    n = sum(1 for s in sessions if s.get("unreadable") == "zstd")
+    if not n:
+        return None
+    v = sys.version_info
+    return (f"{n} Codex session{'s' if n != 1 else ''} can't be read: compressed logs (.zst) need Python "
+            f"{factcache.ZSTD_PYTHON[0]}.{factcache.ZSTD_PYTHON[1]} or newer, and the monitor runs Python {v[0]}.{v[1]}. "
+            "Run `./afcc doctor` for how to fix it.")
+
+
 if __name__ == "__main__":
-    import sys
     import tomllib
     cfg = tomllib.load(open(sys.argv[1] if len(sys.argv) > 1 else "sessions.toml", "rb"))
     print(json.dumps(collect(cfg.get("session", [])), indent=2, default=str))

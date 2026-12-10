@@ -32,6 +32,7 @@ import dismiss  # noqa: E402
 import factcache  # noqa: E402
 import render  # noqa: E402
 import run as run_mod  # noqa: E402
+import schedule  # noqa: E402
 import sources  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -91,6 +92,14 @@ def _theme() -> str | None:
         return None
 
 
+def _schedule() -> schedule.Schedule:
+    """The sweep schedule from sessions.toml (the default when it can't be read; the sweep reports why)."""
+    try:
+        return schedule.load(_config())[0]
+    except (OSError, tomllib.TOMLDecodeError):
+        return schedule.DEFAULT
+
+
 def snapshot() -> tuple[list[dict], dict, dict]:
     """Live sessions (Air taken from the last sweep, since it needs the network) + cached advice + last sweep."""
     cfg = _config()
@@ -121,9 +130,11 @@ def _dismissed_path() -> str:
 def write_page(sessions: list[dict], advice: dict, latest: dict, now: float) -> None:
     """Re-render the dashboard with the live states, so it matches the menu within a minute."""
     os.makedirs(os.path.dirname(DASHBOARD), exist_ok=True)
+    sched = _schedule()
     render.render(sessions, advice, DASHBOARD, error=latest.get("error"), notices=latest.get("notices"),
                   checked_at=latest.get("checked_at"), live_at=now, advice_cost=latest.get("advice_cost"),
-                  next_at=render.next_check(now, run_mod.HOURS, run_mod.WEEKDAYS), theme_name=_theme())
+                  next_at=render.next_check(now, sched.hours, sched.weekdays), theme_name=_theme(),
+                  schedule_text=schedule.describe(sched), first_run=latest.get("first_run"))
 
 
 def due_for_advice(sessions: list[dict], advice: dict, asked: dict, now: float) -> list[str]:
