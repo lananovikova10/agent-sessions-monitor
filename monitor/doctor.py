@@ -40,27 +40,39 @@ def _v(version) -> str:
     return f"{version[0]}.{version[1]}"
 
 
-def check_python(version=None, exe: str | None = None, zstd: bool | None = None,
-                 compressed: int | None = None) -> list[Check]:
+def check_python(version=None, exe: str | None = None, zstd: bool | None = None) -> list[Check]:
+    """The Python in use. Whether its lack of zstd matters is judged with the sessions (check_compressed)."""
     version = version or sys.version_info
     exe = exe or sys.executable
     zstd = factcache.zstd_available() if zstd is None else zstd
-    if compressed is None:
-        compressed = sum(1 for p in sources.codex_rollouts() if p.endswith(".zst"))
     if tuple(version[:2]) < MIN_PYTHON:
         return [Check(FIX, f"Python {_v(version)} at {exe} is too old: the monitor needs {_v(MIN_PYTHON)} or newer",
                       f"Install a newer one ({INSTALL_PYTHON}) and run it through ./afcc, which picks the newest.")]
-    out = [Check(OK, f"Python {_v(version)} at {exe}")]
-    if zstd:
-        out.append(Check(OK, "Compressed Codex logs (.zst) can be read"))
-    elif compressed:
-        out.append(Check(FIX, f"{compressed} compressed Codex log{'s' if compressed != 1 else ''} (.zst) can't be read "
-                              f"with Python {_v(version)}: those sessions show as \"Can't read\"",
-                         f"Install Python {_v(factcache.ZSTD_PYTHON)} or newer ({INSTALL_PYTHON}). ./afcc and the "
-                         "scheduled sweep pick the newest Python they find; `./afcc python` shows which."))
-    else:
-        out.append(Check(SKIP, f"No compressed Codex logs (reading them would need Python {_v(factcache.ZSTD_PYTHON)})"))
-    return out
+    return [Check(OK, f"Python {_v(version)} at {exe}")] + (
+        [Check(OK, "Compressed Codex logs (.zst) can be read")] if zstd else [])
+
+
+def check_compressed(sessions: list[dict], zstd: bool | None = None, version=None,
+                     compressed: int | None = None) -> list[Check]:
+    """FIX only for sessions a sweep shows as "Can't read" for want of zstd; compressed logs outside the window
+    (archived or old) are only mentioned. compressed: how many .zst rollouts exist at all (default: counted)."""
+    version = version or sys.version_info
+    if factcache.zstd_available() if zstd is None else zstd:
+        return []
+    n = sum(1 for s in sessions if s.get("unreadable") == "zstd")
+    if n:
+        return [Check(FIX, f"{n} Codex session{'s' if n != 1 else ''} show{'s' if n == 1 else ''} as \"Can't read\": "
+                           f"{'its log is' if n == 1 else 'their logs are'} compressed (.zst), which Python "
+                           f"{_v(version)} can't read",
+                      f"Install Python {_v(factcache.ZSTD_PYTHON)} or newer ({INSTALL_PYTHON}). ./afcc and the "
+                      "scheduled sweep pick the newest Python they find; `./afcc python` shows which.")]
+    if compressed is None:
+        compressed = sum(1 for p in sources.codex_rollouts() if p.endswith(".zst"))
+    need = f"Python {_v(factcache.ZSTD_PYTHON)}"
+    if compressed:
+        return [Check(SKIP, f"{compressed} older compressed Codex log{'s' if compressed != 1 else ''} (.zst) that sweeps "
+                            f"don't show (archived or older): reading them would need {need}")]
+    return [Check(SKIP, f"No compressed Codex logs (reading them would need {need})")]
 
 
 def check_config(path: str) -> tuple[dict | None, list[Check]]:
@@ -165,7 +177,7 @@ def check_sources(cfg: dict) -> tuple[list[Check], list[dict]]:
     sessions = collect.collect(entries, cfg.get("discover", {}).get("exclude_prompts"))
     report = sources.source_report(cfg, sessions, notices)
     air = next(r for r in report if r["source"] == "air")
-    checks = []
+    checks = check_compressed(sessions)
     if air["status"] == "error":
         fix = ("Run `aircli login`." if "aircli login" in air["detail"] else
                "Check `aircli --json cloud list --all --status` yourself, or turn \"air\" off in [discover] sources.")

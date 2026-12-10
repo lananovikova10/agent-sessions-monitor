@@ -97,6 +97,16 @@ class FindPython(unittest.TestCase):
                 self.assertIn("find_python.sh", body)
                 self.assertNotIn("/opt/homebrew/bin/python3 -I", body)
 
+    def test_entry_points_are_executable(self):
+        # git keeps the mode from the checkout: a 644 afcc breaks `./afcc doctor` on every fresh clone
+        for name in ("afcc", "run.sh", "install.sh", "install-menubar.sh"):
+            with self.subTest(script=name):
+                self.assertTrue(os.access(os.path.join(helpers.ROOT, name), os.X_OK), f"{name} isn't executable")
+                mode = subprocess.run(["git", "ls-files", "-s", name], cwd=helpers.ROOT, capture_output=True,
+                                      text=True).stdout.split(" ")[0] if shutil.which("git") else ""
+                if mode:  # in a git checkout: the committed mode too
+                    self.assertEqual(mode, "100755", f"{name} is committed without the executable bit")
+
     @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
     def test_scripts_parse(self):
         scripts = [os.path.join(helpers.ROOT, *p) for p in (("afcc",), ("run.sh",), ("install.sh",),
@@ -259,20 +269,33 @@ class FirstRunPage(unittest.TestCase):
 
 class DoctorPython(unittest.TestCase):
     def test_too_old(self):
-        (c,) = doctor.check_python((3, 10), "/x/python3", zstd=False, compressed=0)
+        (c,) = doctor.check_python((3, 10), "/x/python3", zstd=False)
         self.assertEqual(c.status, doctor.FIX)
         self.assertIn("3.11", c.title)
 
-    def test_compressed_logs_need_3_14(self):
-        checks = doctor.check_python((3, 12), "/x/python3", zstd=False, compressed=4)
-        self.assertEqual([c.status for c in checks], [doctor.OK, doctor.FIX])
-        self.assertIn("4 compressed Codex logs", checks[1].title)
-        self.assertIn("uv python install 3.14", checks[1].fix)
-
     def test_fine(self):
-        checks = doctor.check_python((3, 14), "/x/python3", zstd=True, compressed=4)
+        checks = doctor.check_python((3, 14), "/x/python3", zstd=True)
         self.assertEqual([c.status for c in checks], [doctor.OK, doctor.OK])
-        self.assertEqual(doctor.check_python((3, 12), "/x", zstd=False, compressed=0)[1].status, doctor.SKIP)
+        self.assertEqual([c.status for c in doctor.check_python((3, 12), "/x", zstd=False)], [doctor.OK])
+
+    def test_unreadable_sessions_need_3_14(self):
+        sessions = [{"kind": "codex", "state": "not_found", "unreadable": "zstd"}, {"kind": "codex", "state": "working"}]
+        (c,) = doctor.check_compressed(sessions, zstd=False, version=(3, 12), compressed=4)
+        self.assertEqual(c.status, doctor.FIX)
+        self.assertIn("1 Codex session shows as \"Can't read\"", c.title)
+        self.assertIn("uv python install 3.14", c.fix)
+
+    def test_old_compressed_logs_outside_the_window_are_no_fix(self):
+        # one old archived .zst, and nothing in the window: the sources table says 0 can't be read, so no FIX
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "archived_sessions"))
+            open(os.path.join(d, "archived_sessions", "rollout-2025-01-02-0000-demo.jsonl.zst"), "wb").close()
+            with mock.patch.object(sources, "CODEX_DIR", d):
+                (c,) = doctor.check_compressed([], zstd=False, version=(3, 12))
+        self.assertEqual(c.status, doctor.SKIP)
+        self.assertIn("1 older compressed Codex log", c.title)
+        self.assertEqual(doctor.check_compressed([], zstd=False, compressed=0)[0].status, doctor.SKIP)
+        self.assertEqual(doctor.check_compressed([{"unreadable": "zstd"}], zstd=True), [])
 
 
 class DoctorConfig(unittest.TestCase):
@@ -373,6 +396,7 @@ class DoctorSources(unittest.TestCase):
         cfg = {"discover": {"sources": ["air"], "active_days": 3}}
         note = "Air cloud tasks are off the scope: the Air CLI sign-in expired. Run `aircli login` to bring them back."
         with mock.patch.object(sources, "discover", lambda c: ([], [note])), \
+                mock.patch.object(doctor, "check_compressed", lambda sessions: []), \
                 mock.patch.object(sources, "aircli_path", lambda: "/x/aircli"):
             checks, report = doctor.check_sources(cfg)
         self.assertEqual(checks[0].status, doctor.FIX)
