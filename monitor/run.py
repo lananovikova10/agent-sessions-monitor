@@ -80,9 +80,10 @@ def main() -> int:
 
     cache_path = os.path.join(STATE_DIR, "advice.json")
     cache = {} if args.force else _load_json(cache_path, {})
-    error, cost = None, None
+    error = None
     if args.no_ai:
         advice = {k: v for k, v in cache.items()}
+        cost = {"skipped": True}  # the footer says so instead of showing no cost
     else:
         advice, error, cost = advise_mod.advise(sessions, cache, **advise_mod.options(settings))
         advise_mod.save_cache(cache_path, advice)

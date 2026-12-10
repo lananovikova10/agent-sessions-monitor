@@ -184,9 +184,12 @@ def needs_you(s: dict, a: dict) -> bool:
 
 
 def cost_text(cost: dict | None) -> str:
-    """The advice step's cost, as in the logs and the page's footer: "advice cost $0.042 in 3 model calls"."""
+    """The advice step's cost, as in the logs and the page's footer: "advice cost $0.042 in 3 model calls".
+    "" when no cost was recorded (a sweep by older code, or none yet)."""
     if not cost:
         return ""
+    if cost.get("skipped"):
+        return "AI step skipped (--no-ai), no advice cost"
     calls, usd = int(cost.get("calls") or 0), float(cost.get("usd") or 0)
     if not calls:
         return "advice cost $0: all advice was cached"
@@ -267,7 +270,7 @@ def render(sessions: list[dict], advice: dict, out_path: str, *, error: str | No
         rest=rest_html,
         rest_n=len(rest),
         blips=json.dumps(blips).replace("</", "<\\/"),
-        cost_line=f' <span class="cost">Last sweep: {e(cost)}.</span>' if cost else "",
+        cost_line=f' <span class="cost">Last sweep: {e(cost or "advice cost not recorded yet")}.</span>',
     )
     tmp = f"{out_path}.{os.getpid()}.tmp"  # the sweep and the menu bar tick may write at the same time
     with open(tmp, "w") as fh:

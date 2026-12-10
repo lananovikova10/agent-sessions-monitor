@@ -30,9 +30,9 @@ Read-only: it never types into or changes a session.
    - Parsed facts are cached per file in `state/facts.json` by size and modification time. A transcript that only grew is read from where the last read stopped, so a refresh reads only new lines. The cache resets when the monitor's code changes.
 3. `monitor/advise.py` sends sessions whose facts changed to `claude -p` (no tools, Sonnet) for advice. Unchanged sessions reuse cached advice from `state/advice.json`.
    - **What is sent:** per session, its name and title, folder path, state, up to 1,200 characters of your last prompt and of the agent's last message, pending tool calls, PR links and recent errors. Tokens, API keys, passwords, private keys and URL credentials are replaced by `[redacted]` first.
-   - **Keeping projects out:** sessions whose folder matches a pattern in `ai_exclude_cwd` (below) send nothing to the model. Their strips show the rule-based state with "AI advice is off for this folder".
-   - **Chunks:** sessions go out in parallel calls of up to 5 (4 at once). A failed call is retried once; if it fails again, only its own sessions keep their older advice, marked "advice not refreshed this sweep" (hover for the error), and the page's notice lists them.
-   - **Cost:** each sweep's cost, as reported by `claude -p`, is logged in `logs/monitor.log` and shown in the page's footer. The menu bar's advice jobs log theirs too.
+   - **Keeping projects out:** sessions whose folder matches a pattern in `ai_exclude_cwd` (below) send nothing to the model. The match ignores case, like macOS folders. Their strips show the rule-based state with "AI advice is off for this folder".
+   - **Chunks:** sessions go out in parallel calls of up to 5 (4 at once). A failed call is retried once, except after a timeout (`advice_timeout_s` applies to each call), so a chunk waits at most one timeout; if it still fails, only its own sessions keep their older advice, marked "advice not refreshed this sweep" (hover for the error), and the page's notice lists them.
+   - **Cost:** each sweep's cost, as reported by `claude -p`, is logged in `logs/monitor.log` and shown in the page's footer. After a `--no-ai` sweep the footer says the AI step was skipped. The menu bar's advice jobs log theirs too.
 4. `monitor/render.py` writes `dashboard/index.html`. The latest raw snapshot is in `state/latest.json`.
    - Advice written for older facts is marked "advice is from before the latest activity": the strip then leads with the live state and its priority comes from the state rules.
 

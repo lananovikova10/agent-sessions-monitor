@@ -66,14 +66,21 @@ class Render(unittest.TestCase):
         self.assertIn("Pick a database", page)
         self.assertNotIn("advice is from before", page)
 
-    def test_footer_shows_the_last_sweeps_cost(self):
+    def footer(self, cost):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "index.html")
-            render.render([], {}, out, checked_at=1_800_000_000, advice_cost={"usd": 0.0421, "calls": 3})
+            render.render([], {}, out, checked_at=1_800_000_000, advice_cost=cost)
             with open(out) as fh:
-                page = fh.read()
-        self.assertIn("Last sweep: advice cost $0.042 in 3 model calls.", page)
-        self.assertNotIn("Last sweep:", self.render([]))  # no AI step, no cost line
+                return fh.read()
+
+    def test_footer_shows_the_last_sweeps_cost(self):
+        self.assertIn("Last sweep: advice cost $0.042 in 3 model calls.", self.footer({"usd": 0.0421, "calls": 3}))
+
+    def test_footer_says_when_the_ai_step_was_skipped(self):
+        self.assertIn("Last sweep: AI step skipped (--no-ai), no advice cost.", self.footer({"skipped": True}))
+
+    def test_footer_says_when_no_cost_was_recorded(self):
+        self.assertIn("Last sweep: advice cost not recorded yet.", self.footer(None))
 
     def test_cost_text(self):
         self.assertEqual(render.cost_text(None), "")

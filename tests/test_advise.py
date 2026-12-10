@@ -66,6 +66,14 @@ class Exclude(unittest.TestCase):
         self.assertFalse(advise.excluded(s, []))
         self.assertFalse(advise.excluded(session("b", cwd=None), ["*"]))
 
+    def test_case_is_ignored(self):
+        s = session("a", cwd="/Users/demo/clients/acme")
+        self.assertTrue(advise.excluded(s, ["/Users/demo/Clients"]))
+
+    def test_bad_setting_is_ignored(self):
+        self.assertEqual(advise.options({"ai_exclude_cwd": 3})["exclude_cwd"], [])
+        self.assertEqual(advise.options({"ai_exclude_cwd": ["~/clients", 3]})["exclude_cwd"], ["~/clients"])
+
     def test_home_is_expanded(self):
         s = session("a", cwd=os.path.expanduser("~/clients/acme"))
         self.assertTrue(advise.excluded(s, ["~/clients"]))
@@ -144,7 +152,7 @@ class Advise(unittest.TestCase):
             keys = [s["key"] for s in json.loads(payload)["sessions"]]
             calls[keys[0]] = calls.get(keys[0], 0) + 1
             if "s5" in keys:
-                raise TimeoutError("timed out after 300 s")
+                raise RuntimeError("claude -p exited 1: overloaded")
             return reply_for(payload)
         sessions = [session(f"s{i}") for i in range(10)]
         cache = {"s5": {"fingerprint": "old", "headline": "Old advice", "generated_at": NOW - 3600}}
@@ -155,11 +163,25 @@ class Advise(unittest.TestCase):
             self.assertEqual(result[f"s{i}"]["headline"], f"Advice for s{i}")
             self.assertNotIn("stale", result[f"s{i}"])
         self.assertTrue(result["s5"]["stale"])
-        self.assertEqual(result["s5"]["error"], "timed out after 300 s")
+        self.assertEqual(result["s5"]["error"], "claude -p exited 1: overloaded")
         self.assertNotIn("s6", result)  # no advice yet, and none invented
         self.assertIn("advice failed for 5 of 10 sessions", error)
         self.assertIn("s5", error)
         self.assertEqual(cost["calls"], 3)
+
+    def test_a_timeout_is_not_retried(self):
+        attempts = []
+
+        def run(payload, model, timeout):
+            attempts.append(1)
+            raise advise.AdviceTimeout(f"claude -p timed out after {timeout} s")
+        cache = {"a": {"fingerprint": "old", "headline": "Old"}}
+        with mock.patch.object(advise, "_run_claude", run):
+            result, error, cost = advise.advise([session("a")], cache, timeout=60)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(cost["calls"], 1)
+        self.assertEqual(result["a"]["error"], "claude -p timed out after 60 s")
+        self.assertIn("claude -p timed out after 60 s", error)
 
     def test_a_retry_can_succeed(self):
         attempts = []
@@ -201,6 +223,13 @@ class RunClaude(unittest.TestCase):
     def test_cost_comes_from_the_reply(self):
         self.assertEqual(self.run_with(json.dumps({"result": "{}", "total_cost_usd": 0.0123})), ("{}", 0.0123))
         self.assertEqual(self.run_with(json.dumps({"result": "{}"})), ("{}", 0.0))
+
+    def test_timeout_has_a_short_message(self):
+        expired = advise.subprocess.TimeoutExpired(["claude", "-p", "--system-prompt", advise.SYSTEM_PROMPT], 300)
+        with mock.patch.object(advise.subprocess, "run", side_effect=expired):
+            with self.assertRaises(advise.AdviceTimeout) as caught:
+                advise._run_claude("{}", "sonnet", 300)
+        self.assertEqual(str(caught.exception), "claude -p timed out after 300 s")
 
     def test_failed_run_raises(self):
         proc = mock.Mock(returncode=1, stdout="", stderr="not logged in")

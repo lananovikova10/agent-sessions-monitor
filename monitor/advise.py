@@ -84,22 +84,24 @@ def redact(value):
 
 def excluded(s: dict, patterns) -> bool:
     """True when the session's folder matches an ai_exclude_cwd pattern (a glob; `~` is allowed).
-    A pattern also covers the folders inside the folders it matches."""
-    cwd = (s.get("cwd") or "").rstrip("/")
+    A pattern also covers the folders inside the folders it matches. Case is ignored, as macOS folders do."""
+    cwd = (s.get("cwd") or "").rstrip("/").lower()
     if not cwd:
         return False
     for pat in patterns or ():
-        pat = os.path.expanduser(str(pat)).rstrip("/")
+        pat = os.path.expanduser(str(pat)).rstrip("/").lower()
         if pat and (fnmatch.fnmatchcase(cwd, pat) or fnmatch.fnmatchcase(cwd, pat + "/*")):
             return True
     return False
 
 
 def options(settings: dict) -> dict:
-    """advise() keyword arguments from [monitor] in sessions.toml."""
+    """advise() keyword arguments from [monitor] in sessions.toml. An ai_exclude_cwd that is neither a string
+    nor a list is ignored rather than stopping the sweep."""
     patterns = settings.get("ai_exclude_cwd") or []
+    patterns = [patterns] if isinstance(patterns, str) else patterns if isinstance(patterns, list) else []
     return {"model": settings.get("model", "sonnet"), "timeout": int(settings.get("advice_timeout_s", 300)),
-            "exclude_cwd": [patterns] if isinstance(patterns, str) else list(patterns)}
+            "exclude_cwd": [p for p in patterns if isinstance(p, str)]}
 
 
 def _brief(s: dict, now: float) -> dict:
@@ -113,12 +115,19 @@ def _brief(s: dict, now: float) -> dict:
     return redact(b) | {"key": s["key"]}  # the reply is matched back by key, so it goes out as is
 
 
+class AdviceTimeout(RuntimeError):
+    """A model call ran out of time. It isn't retried: a retry would double the wait."""
+
+
 def _run_claude(payload: str, model: str, timeout: int) -> tuple[str, float]:
     """One headless call. Returns the reply text and its cost in USD (0 when the reply doesn't say)."""
     exe = shutil.which("claude") or "claude"
     cmd = [exe, "-p", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence",
            "--output-format", "json", "--system-prompt", SYSTEM_PROMPT]
-    proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=timeout)
+    try:
+        proc = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:  # its own message is the whole command line, system prompt included
+        raise AdviceTimeout(f"claude -p timed out after {timeout} s") from None
     if proc.returncode != 0:
         raise RuntimeError(f"claude -p exited {proc.returncode}: {proc.stderr.strip()[:500] or proc.stdout[:500]}")
     envelope = json.loads(proc.stdout)
@@ -139,18 +148,23 @@ def _parse(text: str) -> dict:
 
 
 def _ask(chunk: list[dict], now: float, model: str, timeout: int, retries: int) -> tuple[dict | None, str | None, float, int]:
-    """Advice for one chunk of sessions, retried on failure. Returns (reply or None, error, cost, calls)."""
+    """Advice for one chunk of sessions, retried on failure (but not after a timeout).
+    Returns (reply or None, error, cost, calls)."""
     payload = json.dumps({"now": time.strftime("%a %Y-%m-%d %H:%M"), "sessions": [_brief(s, now) for s in chunk]},
                          ensure_ascii=False, default=str)
-    cost, error = 0.0, None
-    for attempt in range(1 + retries):
+    cost, error, calls = 0.0, None, 0
+    for _ in range(1 + retries):
+        calls += 1
         try:
             text, usd = _run_claude(payload, model, timeout)
             cost += usd
-            return _parse(text), None, cost, attempt + 1
-        except Exception as exc:  # a timeout, a failed run, a reply that isn't JSON
+            return _parse(text), None, cost, calls
+        except AdviceTimeout as exc:
+            error = str(exc)
+            break
+        except Exception as exc:  # a failed run, a reply that isn't JSON
             error = str(exc) or type(exc).__name__
-    return None, error, cost, 1 + retries
+    return None, error, cost, calls
 
 
 def save_cache(path: str, new: dict) -> dict:
